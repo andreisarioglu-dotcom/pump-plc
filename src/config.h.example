@@ -6,6 +6,14 @@
 #define WIFI_SSID      "your-wifi-ssid"
 #define WIFI_PASSWORD  "your-wifi-password"
 
+// WiFi fallback: se la connessione fallisce entro il timeout (rete non trovata
+// o password sbagliata), l'ESP crea questo Access Point con captive portal
+// per scegliere rete e password (salvate in NVS, priorità su WIFI_SSID sopra).
+// NB: WPA2 richiede password di ALMENO 8 caratteri.
+#define WIFI_CONNECT_TIMEOUT_MS  20000
+#define AP_SSID      "PUMP-PLC-SETUP"
+#define AP_PASSWORD  "admin123"
+
 // =============================================================================
 // Email — IMAP (lettura AgBot + comandi) e SMTP (risposte + allarmi)
 // Provider raccomandato: Gmail con app password, oppure Fastmail.
@@ -22,9 +30,8 @@
 #define EMAIL_APP_PASSWORD "xxxx xxxx xxxx xxxx"   // app password Gmail (non la password normale)
 #define EMAIL_OWNER        "Your_email@gmail.com"
 
-// Mittente AgBot — aggiornare con il dominio/indirizzo reale dopo la prima email vera
-// TODO: confermare dopo aver ricevuto la prima email AgBot reale
-#define AGBOT_SENDER_DOMAIN  "@agbot.com.au"
+// Mittente AgBot reale confermato 2026-07-06: notification@gasbot.io
+#define AGBOT_SENDER_DOMAIN  "gasbot.io"
 
 // =============================================================================
 // Modalità pompa
@@ -56,3 +63,13 @@
 // =============================================================================
 #define NTP_SERVER    "pool.ntp.org"
 #define NTP_TZ_OFFSET 36000   // UTC+10 AEST. AEDT (ora legale) = 39600
+
+// =============================================================================
+// OTA remoto (pull HTTPS) — vedi ota_update.h
+// FW_VERSION: incrementare a OGNI build che si pubblica per OTA.
+// OTA_MANIFEST_URL: URL base (default; modificabile da dashboard, salvato NVS)
+//   Deve servire <url>/version.txt e <url>/firmware.bin
+// =============================================================================
+#define FW_VERSION            "1.0.0"
+#define OTA_MANIFEST_URL      ""     // es. "https://raw.githubusercontent.com/<user>/<repo>/main/ota"
+#define OTA_CHECK_INTERVAL_H  6

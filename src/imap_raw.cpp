@@ -96,7 +96,8 @@ static void _extractSubject(const char* headerBlock, String& out) {
 // imapFetchRecent
 // ---------------------------------------------------------------------------
 
-int imapFetchRecent(IMAPEmailCB onEmail) {
+int imapFetchRecent(IMAPEmailCB onEmail, const char* fromFilter,
+                    const char* notFromFilter) {
     const uint32_t t0 = millis();
 
     WiFiClientSecure c;
@@ -152,6 +153,16 @@ int imapFetchRecent(IMAPEmailCB onEmail) {
     } else {
         searchCriteria = "UID SEARCH ALL";
     }
+    // Filtro mittente: solo le email del mittente configurato vengono
+    // processate e cancellate — le altre (es. Gasbot) restano intatte.
+    if (fromFilter && fromFilter[0]) {
+        searchCriteria += String(" FROM \"") + fromFilter + "\"";
+    }
+    // Esclusione mittente AgBot: mai toccare le email livello, anche se i
+    // due mittenti si sovrappongono (test con sample dallo stesso account).
+    if (notFromFilter && notFromFilter[0]) {
+        searchCriteria += String(" NOT FROM \"") + notFromFilter + "\"";
+    }
 
     // Manda SEARCH e raccoglie la linea "* SEARCH ..."
     int uids[MAX_UIDS];
@@ -160,7 +171,7 @@ int imapFetchRecent(IMAPEmailCB onEmail) {
     {
         char tagStr[8];
         snprintf(tagStr, sizeof(tagStr), "A%03d", _tag);
-        char cmdLine[64];
+        char cmdLine[160];
         snprintf(cmdLine, sizeof(cmdLine), "A%03d %s", _tag++, searchCriteria.c_str());
         c.println(cmdLine);
 
@@ -378,4 +389,220 @@ int imapDeleteBefore(const char* beforeDate) {
     _send(c, "LOGOUT");
     c.stop();
     return deleted;
+}
+
+// ---------------------------------------------------------------------------
+// imapFetchRecentWithBody — fetcha Subject + corpo TEXT (max 2KB) per email AgBot.
+// Usa _agbotLastUID separato: completamente indipendente da imapFetchRecent.
+// ---------------------------------------------------------------------------
+
+static int _agbotLastUID = -1;
+
+// Static per evitare 2KB di pressione sullo stack FreeRTOS (~8KB totale per il task main).
+static char _agbotEmailBuf[2048];
+
+// ---------------------------------------------------------------------------
+// _fetchLiteralItem — invia UID FETCH <uid> <item> e legge il literal nella
+// risposta in `out`. Se il literal eccede outSize, i byte in eccesso vengono
+// letti e scartati (drain) per mantenere il protocollo in sync.
+// Ritorna true se un literal è stato letto.
+// ---------------------------------------------------------------------------
+static bool _fetchLiteralItem(WiFiClientSecure& c, int uid, const char* item,
+                              char* out, int outSize,
+                              char* line, int lineSize, uint32_t t0) {
+    char tagStr[8];
+    snprintf(tagStr, sizeof(tagStr), "A%03d", _tag);
+    {
+        char fetchCmd[128];
+        snprintf(fetchCmd, sizeof(fetchCmd), "A%03d UID FETCH %d %s", _tag++, uid, item);
+        c.println(fetchCmd);
+    }
+
+    memset(out, 0, outSize);
+    int bufPos = 0;
+    bool literalRead = false;
+
+    for (int attempt = 0; attempt < 60; attempt++) {
+        if (millis() - t0 > IMAP_TOTAL_TIMEOUT_MS) break;
+        if (!_readLine(c, line, lineSize)) break;
+
+        if (!literalRead) {
+            char* lb = strchr(line, '{');
+            if (lb) {
+                int literalLen = atoi(lb + 1);
+                if (literalLen > 0) {
+                    int remaining = literalLen;
+                    uint32_t tRead = millis();
+                    while (remaining > 0 && millis() - tRead < IMAP_TIMEOUT_MS) {
+                        if (c.available()) {
+                            char ch = c.read();
+                            if (bufPos < outSize - 1) out[bufPos++] = ch;
+                            remaining--;   // oltre outSize: drain, byte scartato
+                        }
+                    }
+                    out[bufPos] = '\0';
+                    literalRead = true;
+                }
+            }
+        }
+
+        if (strncmp(line, tagStr, strlen(tagStr)) == 0) break;
+    }
+    return literalRead;
+}
+
+int imapFetchRecentWithBody(IMAPEmailWithBodyCB onEmail, const char* fromFilter) {
+    const uint32_t t0 = millis();
+
+    WiFiClientSecure c;
+    c.setInsecure();
+    c.setTimeout(10);
+
+    _tag = 1;
+
+    if (!c.connect(EMAIL_IMAP_HOST, EMAIL_IMAP_PORT)) {
+        Serial.println("[IMAP-RAW] AgBot: connessione fallita");
+        return -1;
+    }
+
+    char buf[MAX_LINE];
+    if (!_readLine(c, buf, sizeof(buf))) { c.stop(); return -1; }
+    if (strstr(buf, "* OK") == nullptr && strstr(buf, "* PREAUTH") == nullptr) {
+        c.stop(); return -1;
+    }
+
+    {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "LOGIN \"%s\" \"%s\"",
+                 EMAIL_ADDRESS, EMAIL_APP_PASSWORD);
+        if (!_send(c, cmd)) {
+            Serial.println("[IMAP-RAW] AgBot: LOGIN fallito");
+            c.stop(); return -1;
+        }
+    }
+
+    if (!_send(c, "SELECT INBOX")) {
+        _send(c, "LOGOUT"); c.stop(); return -1;
+    }
+
+    // Build search criteria
+    char searchCmd[128];
+    if (ntpIsSynced()) {
+        time_t t = time(nullptr) - 86400UL;
+        struct tm tm;
+        gmtime_r(&t, &tm);
+        static const char* months[] = {
+            "Jan","Feb","Mar","Apr","May","Jun",
+            "Jul","Aug","Sep","Oct","Nov","Dec"
+        };
+        char since[32];
+        snprintf(since, sizeof(since), "%02d-%s-%04d",
+                 tm.tm_mday, months[tm.tm_mon], 1900 + tm.tm_year);
+        if (fromFilter && fromFilter[0])
+            snprintf(searchCmd, sizeof(searchCmd),
+                     "A%03d UID SEARCH SINCE %s FROM \"%s\"", _tag++, since, fromFilter);
+        else
+            snprintf(searchCmd, sizeof(searchCmd),
+                     "A%03d UID SEARCH SINCE %s", _tag++, since);
+    } else {
+        if (fromFilter && fromFilter[0])
+            snprintf(searchCmd, sizeof(searchCmd),
+                     "A%03d UID SEARCH ALL FROM \"%s\"", _tag++, fromFilter);
+        else
+            snprintf(searchCmd, sizeof(searchCmd),
+                     "A%03d UID SEARCH ALL", _tag++);
+    }
+
+    int uids[MAX_UIDS];
+    int uidCount = 0;
+
+    {
+        char tagStr[8];
+        snprintf(tagStr, sizeof(tagStr), "A%03d", _tag - 1);
+        c.println(searchCmd);
+
+        for (int attempt = 0; attempt < 80; attempt++) {
+            if (millis() - t0 > IMAP_TOTAL_TIMEOUT_MS) { c.stop(); return 0; }
+            if (!_readLine(c, buf, sizeof(buf))) break;
+            if (strncmp(buf, "* SEARCH", 8) == 0) {
+                char* p = buf + 8;
+                while (*p) {
+                    while (*p == ' ') p++;
+                    if (*p >= '1' && *p <= '9') {
+                        int uid = atoi(p);
+                        if (uid > 0 && uidCount < MAX_UIDS) uids[uidCount++] = uid;
+                        while (*p >= '0' && *p <= '9') p++;
+                    } else break;
+                }
+            }
+            if (strncmp(buf, tagStr, strlen(tagStr)) == 0) break;
+        }
+    }
+
+    Serial.printf("[IMAP-RAW] AgBot UID SEARCH: %d risultati\n", uidCount);
+
+    if (uidCount == 0) { _send(c, "LOGOUT"); c.stop(); return 0; }
+
+    // NB: nessuno skip alla prima run — le email AgBot processate vengono
+    // cancellate, quindi tutto ciò che il SEARCH trova (filtrato FROM, SINCE
+    // 24h) è per definizione non ancora processato. Gli eventi livello sono
+    // idempotenti: rielaborarli dopo un reboot è sicuro.
+    if (_agbotLastUID == -1) _agbotLastUID = 0;
+
+    int processed = 0;
+    int newMaxUID = _agbotLastUID;
+
+    for (int i = 0; i < uidCount; i++) {
+        if (millis() - t0 > IMAP_TOTAL_TIMEOUT_MS) {
+            Serial.println("[IMAP-RAW] AgBot: timeout complessivo, abort");
+            break;
+        }
+
+        int uid = uids[i];
+        if (uid <= _agbotLastUID) continue;
+
+        // Fetch 1: solo l'header Subject (literal piccolo, sempre completo).
+        // Fetch 2: BODY.PEEK[TEXT]<0.2048> — SOLO il corpo, senza gli header.
+        //   Gli header Gmail reali (DKIM/ARC/Received) superano da soli i 2KB:
+        //   con BODY.PEEK[]<0.2048> il body non entrava mai nella finestra.
+        //   BODY.PEEK non marca il messaggio come letto.
+        char hdrBuf[192];
+        bool hdrRead = _fetchLiteralItem(c, uid,
+                            "BODY.PEEK[HEADER.FIELDS (SUBJECT)]",
+                            hdrBuf, sizeof(hdrBuf), buf, sizeof(buf), t0);
+
+        bool bodyRead = _fetchLiteralItem(c, uid,
+                            "BODY.PEEK[TEXT]<0.2048>",
+                            _agbotEmailBuf, sizeof(_agbotEmailBuf),
+                            buf, sizeof(buf), t0);
+
+        String subject, body;
+        if (hdrRead) _extractSubject(hdrBuf, subject);
+        if (bodyRead) body = String(_agbotEmailBuf);
+
+        if (bodyRead || hdrRead) {
+            Serial.printf("[IMAP-RAW] AgBot UID %d sub: '%s' body: %d byte\n",
+                          uid, subject.c_str(), body.length());
+            onEmail(uid, subject, body);
+        } else {
+            Serial.printf("[IMAP-RAW] AgBot UID %d: nessun literal letto, skip\n", uid);
+        }
+
+        {
+            char storeCmd[64];
+            snprintf(storeCmd, sizeof(storeCmd), "UID STORE %d +FLAGS (\\Deleted)", uid);
+            _send(c, storeCmd);
+        }
+
+        if (uid > newMaxUID) newMaxUID = uid;
+        processed++;
+    }
+
+    _agbotLastUID = newMaxUID;
+
+    if (processed > 0) _send(c, "EXPUNGE");
+
+    _send(c, "LOGOUT");
+    c.stop();
+    return processed;
 }

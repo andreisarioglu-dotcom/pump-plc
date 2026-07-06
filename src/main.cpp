@@ -10,12 +10,13 @@
 #include "agbot_email_parser.h"
 #include "manual_command_email.h"
 #include "ntp_time.h"
+#include "wifi_manager.h"
+#include "ota_update.h"
 #include <WiFi.h>
 
 // ---------------------------------------------------------------------------
 // Prototipi
 // ---------------------------------------------------------------------------
-static void wifiConnect();
 static void onWifiEvent(WiFiEvent_t event);
 
 // ---------------------------------------------------------------------------
@@ -24,6 +25,9 @@ static void onWifiEvent(WiFiEvent_t event);
 static bool     _wifiEverConnected = false;
 static uint32_t _lastEmailCheck    = 0;
 static uint32_t _lastCleanup       = 0;
+// Alterna AgBot e manual command check: mai due sessioni IMAP back-to-back.
+// Ogni sessione può durare fino a 25s; due consecutive sfiorerebbero il WDT (30s).
+static bool     _emailPhaseAgbot   = true;
 
 // ---------------------------------------------------------------------------
 // setup()
@@ -56,9 +60,23 @@ void setup() {
     // 3. System health (watchdog software)
     systemHealthInit();
 
-    // 4. WiFi
+    // 3b. AgBot parser (soglie NVS + warning placeholder domain)
+    agbotParserInit();
+
+    // 3c. Mittente autorizzato comandi email (NVS, default EMAIL_OWNER)
+    manualCommandEmailInit();
+
+    // 4. WiFi — STA con credenziali NVS/config.h; se fallisce (rete non
+    //    trovata o password sbagliata) → AP di provisioning con captive portal
     WiFi.onEvent(onWifiEvent);
-    wifiConnect();
+    if (!wifiManagerConnect()) {
+        setSystemState(STATE_WIFI_RECONNECTING);   // LED viola lampeggiante
+        wifiManagerStartAP();
+        addLogEntry("WiFi failed - AP provisioning active");
+        Serial.println("Boot in AP provisioning. Pompa OFF, web server principale non avviato.");
+        Serial.println("Comandi Serial (test hardware): r1on / r1off / status");
+        return;   // il resto dell'init richiede la rete; loop() gestisce il portal
+    }
 
     // 5. NTP (solo se già connesso; altrimenti si avvia nell'evento GOT_IP)
     if (WiFi.status() == WL_CONNECTED) {
@@ -68,9 +86,12 @@ void setup() {
     // 6. Web server
     webServerInit();
 
+    // 7. OTA remoto (pull HTTPS — impostazioni NVS/dashboard)
+    otaInit();
+
     // Sistema pronto — entra in AUTO (pompa OFF, aspetta eventi AgBot)
     setSystemState(STATE_AUTO);
-    addLogEntry("Sistema avviato");
+    addLogEntry("System started");
     Serial.println("Boot completo. IP: " + WiFi.localIP().toString());
     Serial.println("Comandi Serial (test hardware): r1on / r1off / status");
 }
@@ -85,15 +106,30 @@ void loop() {
     // LED e buzzer in base allo stato corrente
     alarmIoUpdate();
 
-    // Comandi dalla dashboard web (flag settati dai callback async)
-    webServerProcess();
+    // AP provisioning: DNS captive portal + reboot differito + retry STA.
+    // In questa modalità il web server principale non è avviato: solo il
+    // portal, il watchdog e i comandi Serial restano attivi. Pompa OFF.
+    if (wifiManagerIsAPMode()) {
+        wifiManagerProcess();
+    } else {
+        // Comandi dalla dashboard web (flag settati dai callback async)
+        webServerProcess();
+        // OTA remoto: check periodico + richieste manuali dalla dashboard
+        otaProcess();
+    }
 
-    // Polling email (AgBot + comandi manuali)
-    if (WiFi.status() == WL_CONNECTED) {
+    // Polling email — AgBot e manual command alternati ogni EMAIL_POLL_INTERVAL_MS.
+    // Una sola sessione IMAP per ciclo: evita di avvicinare il WDT hardware (30s).
+    // Escluso in AP provisioning (nessun init completo del sistema).
+    if (!wifiManagerIsAPMode() && WiFi.status() == WL_CONNECTED) {
         if (millis() - _lastEmailCheck > EMAIL_POLL_INTERVAL_MS) {
             _lastEmailCheck = millis();
-            agbotEmailCheck();
-            manualCommandEmailCheck();
+            if (_emailPhaseAgbot) {
+                agbotEmailCheck();
+            } else {
+                manualCommandEmailCheck();
+            }
+            _emailPhaseAgbot = !_emailPhaseAgbot;
         }
         // Pulizia email vecchie (>30gg) — una volta ogni ora
         if (millis() - _lastCleanup > 60UL * 60UL * 1000UL) {
@@ -117,8 +153,14 @@ void loop() {
                 isPumpAllowed() ? "ON" : "OFF",
                 systemStateToString(getSystemState()),
                 millis() / 1000);
+        } else if (cmd.startsWith("agbot_test ")) {
+#ifdef DEBUG_AGBOT
+            agbotTestInject(cmd.substring(11));
+#else
+            Serial.println("DEBUG_AGBOT non definito — aggiungilo in config.h per abilitare");
+#endif
         } else if (cmd.length() > 0) {
-            Serial.println("Comandi: r1on / r1off / status");
+            Serial.println("Comandi: r1on / r1off / status / agbot_test <pct|bad>");
         }
     }
 
@@ -128,31 +170,20 @@ void loop() {
 // ---------------------------------------------------------------------------
 // WiFi helpers
 // ---------------------------------------------------------------------------
-static void wifiConnect() {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.print("Connessione WiFi");
-    uint32_t t = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) {
-        delay(500);
-        Serial.print(".");
-    }
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("\nWiFi timeout — sistema parte senza rete");
-        setSystemState(STATE_WIFI_RECONNECTING);
-    } else {
-        Serial.println(" OK");
-    }
-}
-
 static void onWifiEvent(WiFiEvent_t event) {
+    // In AP provisioning gli eventi STA (disconnect da retry con password
+    // errata, scan, ecc.) non devono toccare lo stato sistema né riconnettere:
+    // se ne occupa wifiManagerProcess().
+    if (wifiManagerIsAPMode()) return;
+
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
             _wifiEverConnected = true;
             if (getSystemState() == STATE_WIFI_RECONNECTING) {
                 setSystemState(STATE_AUTO);
-                addLogEntry("WiFi riconnesso");
+                addLogEntry("WiFi reconnected");
             }
+            ledFlashWifiOk();   // ciano fisso 2s: connessione riuscita
             ntpInit();
             Serial.println("WiFi connesso: " + WiFi.localIP().toString());
             break;
@@ -160,7 +191,7 @@ static void onWifiEvent(WiFiEvent_t event) {
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
             if (_wifiEverConnected && getSystemState() != STATE_STALE_DATA) {
                 setSystemState(STATE_WIFI_RECONNECTING);
-                addLogEntry("WiFi disconnesso — riconnessione in corso");
+                addLogEntry("WiFi disconnected - reconnecting");
             }
             WiFi.reconnect();
             break;

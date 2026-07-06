@@ -1,5 +1,6 @@
 #include "manual_command_email.h"
 #include "imap_raw.h"
+#include "agbot_email_parser.h"
 #include "system_health.h"
 #include "pump_controller.h"
 #include "alarm_io.h"
@@ -8,6 +9,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <time.h>
+#include <Preferences.h>
 
 // ---------------------------------------------------------------------------
 // Comandi via email (subject case-insensitive):
@@ -15,7 +17,36 @@
 //   "off"    → 2 beep + relè CH1 OFF (MANUAL)
 //   "auto"   → torna AUTO
 //   "status" → stato su Serial
+// Accettati solo dal mittente configurato (filtro FROM nel UID SEARCH).
 // ---------------------------------------------------------------------------
+
+static Preferences _emailPrefs;
+static String      _cmdSender;   // mittente autorizzato (NVS, default EMAIL_OWNER)
+
+void manualCommandEmailInit() {
+    _emailPrefs.begin("email", true);
+    _cmdSender = _emailPrefs.getString("cmd_from", "");
+    _emailPrefs.end();
+    if (_cmdSender.length() == 0) _cmdSender = EMAIL_OWNER;
+    Serial.printf("[Email] Mittente comandi autorizzato: '%s'\n", _cmdSender.c_str());
+}
+
+String manualCmdGetSender() { return _cmdSender; }
+
+bool manualCmdSetSender(const String& sender) {
+    String s = sender;
+    s.trim();
+    // Minimo sensato: contiene "@" o "." ed è corto abbastanza per il SEARCH
+    if (s.length() < 3 || s.length() > 64 ||
+        (s.indexOf('@') < 0 && s.indexOf('.') < 0) ||
+        s.indexOf('"') >= 0) return false;
+    _cmdSender = s;
+    _emailPrefs.begin("email", false);
+    _emailPrefs.putString("cmd_from", _cmdSender);
+    _emailPrefs.end();
+    Serial.printf("[Email] Nuovo mittente comandi: '%s'\n", _cmdSender.c_str());
+    return true;
+}
 
 static void _onEmail(int uid, const String& rawSubject) {
     String sub = rawSubject;
@@ -23,24 +54,25 @@ static void _onEmail(int uid, const String& rawSubject) {
     sub.trim();
 
     Serial.println("[Email] Subject: '" + sub + "' (UID " + String(uid) + ")");
+    ledFlashEmail();   // feedback visivo: email ricevuta
 
     if (sub == "on") {
         enterManualMode();
         setPumpAllowed(true);
         beepSingle();
-        addLogEntry(("Email: POMPA ON — " + ntpGetTimestamp()).c_str());
-        Serial.println("[Email] → POMPA ON");
+        addLogEntry(("Email: PUMP ON — " + ntpGetTimestamp()).c_str());
+        Serial.println("[Email] → PUMP ON");
 
     } else if (sub == "off") {
         enterManualMode();
         setPumpAllowed(false);
         beepSingle(); delay(220); beepSingle();
-        addLogEntry(("Email: POMPA OFF — " + ntpGetTimestamp()).c_str());
-        Serial.println("[Email] → POMPA OFF");
+        addLogEntry(("Email: PUMP OFF — " + ntpGetTimestamp()).c_str());
+        Serial.println("[Email] → PUMP OFF");
 
     } else if (sub == "auto") {
         setSystemState(STATE_AUTO);
-        addLogEntry(("Email: torna AUTO — " + ntpGetTimestamp()).c_str());
+        addLogEntry(("Email: back to AUTO — " + ntpGetTimestamp()).c_str());
         Serial.println("[Email] → AUTO");
 
     } else if (sub == "status") {
@@ -51,7 +83,7 @@ static void _onEmail(int uid, const String& rawSubject) {
 
     } else {
         Serial.println("[Email] Subject ignorato: '" + sub + "'");
-        addLogEntry(("Email ignorata (subject: " + sub + ")").c_str());
+        addLogEntry(("Email ignored (subject: " + sub + ")").c_str());
     }
 }
 
@@ -60,7 +92,12 @@ static void _onEmail(int uid, const String& rawSubject) {
 void manualCommandEmailCheck() {
     if (WiFi.status() != WL_CONNECTED) return;
 
-    int result = imapFetchRecent(_onEmail);
+    // Filtro FROM: solo il mittente autorizzato. NOT FROM mittente AgBot:
+    // il check comandi non deve MAI processare/cancellare le email livello,
+    // nemmeno quando i due mittenti si sovrappongono (test con sample
+    // inviati dal proprio account).
+    int result = imapFetchRecent(_onEmail, _cmdSender.c_str(),
+                                 agbotGetSenderDomain().c_str());
     if (result < 0)
         Serial.println("[Email] Errore connessione IMAP");
     else if (result == 0)

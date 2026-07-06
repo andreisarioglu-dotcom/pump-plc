@@ -11,3 +11,9 @@ void beepBoot();
 
 // Beep singolo di notifica (evento AgBot non interpretato, ecc.)
 void beepSingle();
+
+// Flash LED non bloccanti (overlay temporaneo sullo stato corrente):
+// - ledFlashEmail():   ciano lampeggiante ~1.5s — email ricevuta (AgBot o comando)
+// - ledFlashWifiOk():  ciano fisso ~2s — WiFi appena connesso con successo
+void ledFlashEmail();
+void ledFlashWifiOk();

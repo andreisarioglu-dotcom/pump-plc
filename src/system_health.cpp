@@ -70,10 +70,10 @@ void systemHealthUpdate() {
     if (_hadFirstAgbot) {
         uint32_t elapsed = millis() - _lastAgbotMs;
         if (elapsed > STALE_DATA_TIMEOUT_MS) {
-            setError("Nessun evento AgBot per >24h — watchdog attivato");
+            setError("No AgBot event for >24h - watchdog triggered");
             setSystemState(STATE_STALE_DATA);
             setPumpAllowed(false);  // fail-safe: pompa spenta
-            addLogEntry("STALE_DATA: pompa forzata OFF, attesa riconnessione AgBot");
+            addLogEntry("STALE_DATA: pump forced OFF, waiting for AgBot");
             return;
         }
     }
@@ -82,7 +82,7 @@ void systemHealthUpdate() {
     if (_state == STATE_MANUAL) {
         if (millis() - _manualStartMs > MANUAL_MODE_TIMEOUT_MS) {
             setSystemState(STATE_AUTO);
-            addLogEntry("Timeout MANUAL (6h) — torna AUTO");
+            addLogEntry("MANUAL timeout - back to AUTO");
         }
     }
 }
@@ -105,7 +105,7 @@ void recordAgbotEvent(const char* timestamp) {
     if (_state == STATE_STALE_DATA) {
         clearError();
         setSystemState(STATE_AUTO);
-        addLogEntry("AgBot ricevuto — uscita da STALE_DATA, torna AUTO");
+        addLogEntry("AgBot received - leaving STALE_DATA, back to AUTO");
     }
 }
 

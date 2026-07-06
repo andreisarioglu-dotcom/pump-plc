@@ -15,7 +15,7 @@ decisioni architetturali e TODO aperti. Aggiornato dopo ogni task completato.
 | 4 | web_server — dashboard mobile + API JSON + comandi + auth | ✅ Completo |
 | 5 | system_health — watchdog software STALE_DATA + esp_task_wdt | ✅ Completo |
 | 6 | alarm_io — LED WS2812 + buzzer passivo, stati da spec sezione 8 | ✅ Completo |
-| 7 | agbot_email_parser — IMAP read-only, parsing email AgBot | 🔲 Stub — attende sample email reale |
+| 7 | agbot_email_parser — IMAP read-only, parsing email AgBot | ✅ Completo — adattato al formato Gasbot reale (2026-07-06), 14 unit test host-side OK. Test sul campo con flash pendente |
 | 8 | manual_command_email — IMAP comandi + SMTP risposte | 🟡 IMAP comandi ✅ — SMTP risposte TODO |
 | 9 | ntp_time | ✅ Completo (usa SNTP built-in ESP32) |
 | 10 | Test integrato end-to-end + cablaggio fisico pompa | 🔲 Da fare dopo task 7-8 |
@@ -131,9 +131,11 @@ status  → stampa stato attuale pompa + sistema + uptime
     ├── alarm_io.h/cpp          — LED WS2812 + buzzer passivo
     ├── system_health.h/cpp     — stati sistema, watchdog, log circolare
     ├── web_server.h/cpp        — dashboard HTTP, API JSON, comandi
-    ├── agbot_email_parser.h/cpp — STUB — parsing email AgBot (Task 7)
+    ├── agbot_email_parser.h/cpp — parsing email AgBot/Gasbot (Task 7 ✅)
     ├── manual_command_email.h/cpp — comandi email via IMAP (Task 8 parziale)
     ├── imap_raw.h/cpp          — client IMAP raw su TLS (WiFiClientSecure)
+    ├── wifi_manager.h/cpp      — STA con credenziali NVS + AP provisioning captive portal
+    ├── ota_update.h/cpp        — OTA remoto pull HTTPS (version.txt + firmware.bin)
     └── ntp_time.h/cpp          — sync orario SNTP
 ```
 
@@ -143,6 +145,11 @@ status  → stampa stato attuale pompa + sistema + uptime
 
 ### Fail-safe pompa (CRITICO — non modificare senza ragione)
 
+- **CH2 = ridondanza di CH1** (2026-07-06): `setPumpAllowed()` pilota SEMPRE
+  entrambi i relè. Cablaggio consigliato: contatti NO di CH1 e CH2 in **SERIE**
+  (pompa gira solo se entrambi eccitati → qualunque guasto singolo = pompa OFF).
+  In parallelo coprirebbe solo il guasto "contatto che non chiude", ma un
+  contatto incollato terrebbe la pompa accesa. Decidere con l'elettricista.
 - Relè CH1 cablato su contatto **NO (Normally Open)**
 - `setPumpAllowed(false)` → GPIO LOW → relè a riposo → circuito pompa **aperto** (spenta)
 - `setPumpAllowed(true)` → GPIO HIGH → relè eccitato → circuito pompa **chiuso** (accesa)
@@ -162,12 +169,122 @@ status  → stampa stato attuale pompa + sistema + uptime
 - Timeout automatico dopo `MANUAL_MODE_TIMEOUT_MS` (6h default) → torna AUTO
 - Timeout gestito in `systemHealthUpdate()` con `enterManualMode()` che registra il timestamp
 
+### WiFi manager — AP provisioning (wifi_manager.cpp, 2026-07-06)
+
+- Boot: `wifiManagerConnect()` — credenziali da NVS namespace `"wifi"` (chiavi
+  `ssid`/`pass`); se NVS vuoto, fallback a `WIFI_SSID`/`WIFI_PASSWORD` di config.h.
+  Le credenziali salvate dal portal hanno quindi PRIORITÀ su config.h.
+- Se la STA non si connette entro `WIFI_CONNECT_TIMEOUT_MS` (20s — rete non trovata
+  o password sbagliata) → `wifiManagerStartAP()`: softAP `AP_SSID`/`AP_PASSWORD`
+  ("PUMP-PLC-SETUP" / "admin123" — WPA2 richiede min 8 char, "admin" da solo non valido),
+  IP 192.168.4.1, DNS wildcard captive portal (i telefoni aprono la pagina da soli).
+- Portal (inglese, mobile): scan reti async (`/scan` JSON), click sulla rete
+  compila il form, POST `/save` → NVS → reboot differito 1.5s (mai ESP.restart()
+  dentro un handler async).
+- In AP mode: pompa OFF (fail-safe default), web server principale NON avviato
+  (il portal usa la porta 80), niente NTP/email, `setup()` esce subito dopo
+  `wifiManagerStartAP()`. `loop()` chiama `wifiManagerProcess()` (DNS + reboot
+  differito + retry STA ogni 5 min: se il router era solo giù, riavvio pulito
+  appena riconnesso). LED = STATE_WIFI_RECONNECTING (viola lampeggiante).
+- `onWifiEvent` in main.cpp ha guardia `wifiManagerIsAPMode()` — gli eventi
+  STA_DISCONNECTED dei retry non toccano lo stato sistema.
+- Usa `DNSServer` (built-in arduino-esp32) — nessuna nuova libreria in lib_deps.
+
 ### Web server
 
 - `ESPAsyncWebServer` su porta 80 — non blocca il loop principale
 - I callback async settano `_pendingCommand` (std::atomic) — processato nel loop da `webServerProcess()`
 - HTTP Basic Auth su tutti gli endpoint
 - Auto-refresh JSON ogni 5 secondi via JavaScript
+
+### AgBot email parser (agbot_email_parser.cpp)
+
+- **Formato email Gasbot reale (confermato 2026-07-06)**: mittente `notification@gasbot.io`,
+  subject `"Agbot Notification"` (nessuna %), body:
+  `"Agbot Liquid Monitor: Maitland C Shed fill level has crossed 87% threshold and is now 88%"`
+  → DUE percentuali nel body: soglia attraversata (87%) e livello attuale (88%)
+- Fetch via `imapFetchRecentWithBody()` — usa `_agbotLastUID` separato da `_lastUID`
+  di `imapFetchRecent` (due funzioni completamente indipendenti, zero interferenze)
+- Fetch IMAP in DUE comandi per UID (helper `_fetchLiteralItem` in imap_raw.cpp):
+  1. `BODY.PEEK[HEADER.FIELDS (SUBJECT)]` — solo il subject
+  2. `BODY.PEEK[TEXT]<0.2048>` — solo il CORPO, primi 2KB
+  Il vecchio `BODY.PEEK[]<0.2048>` prendeva header+body: gli header Gmail reali
+  (DKIM/ARC/Received) superano da soli i 2KB → il body non entrava mai nella
+  finestra, e un literal esattamente = 2048 veniva scartato come "anomalo".
+  Ora i literal oversize vengono letti e scartati (drain) per tenere il protocollo in sync.
+- Filtro `FROM "AGBOT_SENDER_DOMAIN"` nel `UID SEARCH` — solo email AgBot vengono
+  fetchate e cancellate; le email di comando manuale restano intatte per `imapFetchRecent`.
+  `AGBOT_SENDER_DOMAIN = "gasbot.io"` (match substring sul From)
+- Estrazione percentuale a due livelli (`extractPercentage`):
+  1. **Ancora `"is now NN%"`** (case-insensitive, prima % entro 40 char dall'ancora;
+     con più occorrenze vince l'ultima) — body prima, poi subject
+  2. Fallback formato sconosciuto: ULTIMA occorrenza di `\d+(\.\d+)?\s*%` (subject, poi body)
+  Prima dell'estrazione il body passa per `_decodeQuotedPrintable` (rimozione soft
+  break `=\r\n` che possono spezzare il numero a metà riga, decodifica `=XX`).
+  Logica verificata con 14 unit test host-side (email reale → 88%, QP split, decimali,
+  case-insensitive, soglie 60/71, fallback, nessuna %)
+- Debug: `agbotTestInject("real")` inietta la replica esatta dell'email Gasbot reale (atteso 88%)
+- Logica pompa (rispetto MANUAL): `<= LOW` → ON, `>= HIGH` → OFF, fascia media →
+  nessuna azione. In STATE_MANUAL: watchdog resettato ma pompa invariata.
+- PUMP_MODE: gestito con `#if PUMP_MODE == PUMP_MODE_FILL / PUMP_MODE_DRAIN` in
+  `_applyAgbotLevel` — cambio config.h sufficiente per invertire la logica
+- Soglie in NVS namespace `"agbot"` (chiavi `low_pct`, `high_pct`, `pump_max_h`),
+  configurabili a runtime via dashboard web (`/api/agbot/settings`)
+- PUMP_ON_MAX: timer locale `_agbotPumpOnMs` — se pompa ON da AgBot per più di
+  `_maxHours` ore senza email >= HIGH: spegnimento automatico + notifica email
+- Buffer `_agbotEmailBuf[2048]` statico (non sullo stack): evita pressione sullo
+  stack FreeRTOS (~8KB totale per il task main)
+- Alternanza IMAP in `main.cpp`: AgBot e manual command si alternano ogni
+  `EMAIL_POLL_INTERVAL_MS` — mai due sessioni IMAP back-to-back (WDT 30s)
+
+### Mittenti email configurabili + feedback LED (2026-07-06)
+
+- **Comandi manuali**: accettati SOLO dal mittente in NVS `"email"/"cmd_from"`
+  (default `EMAIL_OWNER`). `imapFetchRecent` ora accetta `fromFilter` — questo
+  fixa anche un bug serio: senza filtro, il check comandi processava e CANCELLAVA
+  qualunque email nuova, incluse le Gasbot destinate all'altro parser.
+- `imapFetchRecent` accetta anche `notFromFilter`: il check comandi passa il
+  mittente AgBot come esclusione (`NOT FROM`) — mai processare/cancellare email
+  livello anche se i due mittenti si sovrappongono (test con sample dallo stesso
+  account). ATTENZIONE: se cmd_from è un sottoinsieme di agbot_from (es. test
+  con agbot_from="gmail.com" e cmd_from="...@gmail.com") i comandi vengono
+  esclusi del tutto finché i mittenti si sovrappongono.
+- **Prima run AgBot**: rimosso lo skip iniziale (`_agbotLastUID` init) — le email
+  processate vengono cancellate, quindi ciò che è in inbox è non-processato per
+  definizione. Eventi livello idempotenti → sicuro rielaborare dopo reboot.
+  Lo skip prima-run resta per i COMANDI (non idempotenti: un "on" vecchio non
+  deve riaccendere la pompa dopo un reboot).
+- **Mittente AgBot**: NVS `"email"/"agbot_from"` (default `AGBOT_SENDER_DOMAIN`).
+- Entrambi configurabili dalla dashboard (card "Email Settings",
+  `/api/email/settings` GET/POST). Init: `manualCommandEmailInit()` in setup().
+- **Dashboard interamente in inglese** (UI + log entries in tutto il codebase;
+  i messaggi Serial restano in italiano).
+- **LED overlay** (alarm_io): `ledFlashEmail()` ciano lampeggiante 1.5s a ogni
+  email processata (AgBot o comando); `ledFlashWifiOk()` ciano fisso 2s su
+  GOT_IP. Overlay non bloccante, priorità su tutti gli stati.
+- **Beep connessione persa**: doppio beep basso (600Hz) ogni 60s in
+  STATE_WIFI_RECONNECTING (incluso AP provisioning) — `WIFI_BEEP_MS` in alarm_io.cpp.
+
+### OTA remoto — pull HTTPS (ota_update.cpp, 2026-07-06)
+
+- **Pull, non push**: il PLC esce verso internet in HTTPS — funziona da qualsiasi
+  rete, zero porte aperte sul router. Partizioni `default_8MB.csv` (ota_0/ota_1) già ok.
+- URL base configurabile (dashboard card "Firmware (Remote OTA)", NVS `"ota"`):
+  il PLC scarica `<url>/version.txt` (una riga, es. "1.0.1") e se diversa da
+  `FW_VERSION` scarica `<url>/firmware.bin` nello slot inattivo e riavvia.
+- Check automatico: 1 min dopo il boot, poi ogni `check_h` ore (default 6, se
+  "Auto update" attivo). Check manuale: bottone "Check for Update Now"
+  (`/api/ota/check` → flag atomico → `otaProcess()` nel loop, mai nell'handler async).
+- Durante il download: `esp_task_wdt_reset()` nel loop di lettura (il WDT 30s
+  non scatta), pompa forzata OFF prima del flash, timeout complessivo 5 min.
+- **Flusso di pubblicazione update**:
+  1. Incrementare `FW_VERSION` in config.h (E in config.h.example per coerenza)
+  2. `pio run` → binario in `.pio/build/esp32s3_relay/firmware.bin`
+  3. Copiare `firmware.bin` + `version.txt` (contenente la nuova versione) in una
+     cartella servita via HTTPS — es. repo GitHub pubblico, URL
+     `https://raw.githubusercontent.com/<user>/<repo>/main/ota`
+  4. Il PLC si aggiorna al prossimo check (o subito con "Check Now")
+- HTTPClient con `setInsecure()` (niente pinning) + follow redirects (GitHub).
 
 ### Email — IMAP raw (imap_raw.cpp)
 
@@ -212,7 +329,7 @@ status  → stampa stato attuale pompa + sistema + uptime
 | # | Domanda | Impatto | Stato |
 |---|---------|---------|-------|
 | A | **Direzione pompa**: riempimento o prelievo? | `PUMP_MODE` in config.h — logica AgBot invertita tra i due | ❌ Non confermato |
-| B | **Sample email AgBot**: mittente reale + esempio subject/body | Necessario per implementare Task 7 | ❌ In attesa |
+| B | **Sample email AgBot**: mittente reale + esempio subject/body | Confermato 2026-07-06: `notification@gasbot.io`, "…is now 88%" — parser adattato | ✅ Risolto |
 | C | Soglia watchdog STALE_DATA: 24h è il default, ok? | `STALE_DATA_TIMEOUT_MS` in config.h | ❌ Non confermato |
 | D | Timeout MANUAL: 6h o "fino al prossimo evento AgBot"? | `MANUAL_MODE_TIMEOUT_MS` in config.h | ❌ Non confermato |
 
@@ -220,24 +337,27 @@ status  → stampa stato attuale pompa + sistema + uptime
 
 ## TODO tecnici
 
-- [ ] **Task 7**: implementare `agbot_email_parser.cpp` quando arriva il sample email
-  - Aggiungere variante di `imapFetchRecent` (o riusarla con callback diverso) che legge
-    anche il BODY oltre al SUBJECT se il parser AgBot ne ha bisogno
-  - Determinare pattern soggetto/corpo AgBot dal sample reale
-  - Parsing defensive: se formato non riconosciuto → `setAgbotParseError(true)`, no azione pompa
+- [x] **Task 7 — formato email AgBot reale**: parser adattato all'email Gasbot vera
+  (2026-07-06). Ancora "is now NN%", decodifica QP, fetch BODY.PEEK[TEXT] separato
+  dagli header, `AGBOT_SENDER_DOMAIN = "gasbot.io"`. 14 unit test host-side OK.
+- [ ] **Task 7 — verifica sul campo**: flashare e attendere la prossima email Gasbot
+  reale (o testare subito via Serial con `agbotTestInject("real")` se DEBUG_AGBOT attivo).
+  NB: la build firmware va fatta localmente con `pio run` (non possibile nel sandbox).
 - [x] **Task 8 — IMAP comandi**: `manual_command_email.cpp` funzionante
   - on/off/auto/status via subject — testato sul campo ✅
   - Usa `imap_raw.cpp` (raw TLS) invece di ESP Mail Client (incompatibile con Gmail)
 - [ ] **Task 8 — SMTP risposte**: `sendStatusEmail()` ancora stub
   - Inviare risposta email dopo ogni comando (anche non riconosciuti)
   - `sendStatusEmail()` usata anche per allarmi STALE_DATA
-- [ ] **NVS provisioning**: migrare credenziali da `config.h` a NVS
-  - Pagina web di provisioning al primo boot (quando config vuota)
-  - Elimina credenziali dal codice sorgente completamente
+- [x] **NVS provisioning WiFi**: fatto 2026-07-06 via wifi_manager (AP captive portal,
+  credenziali WiFi in NVS con priorità su config.h)
+- [ ] **NVS provisioning email**: migrare anche credenziali email da `config.h` a NVS
+  per eliminare completamente le credenziali dal codice sorgente
 - [ ] **MANUAL timeout**: decidere se resettare il timer MANUAL a ogni nuovo evento AgBot
   (attualmente scade sempre dopo 6h, indipendentemente dagli eventi AgBot)
-- [ ] **Cablaggio fisico**: verificare con tester continuità NO/NC/COM su CH1
-  prima di collegare la pompa a 220VAC (coinvolgere elettricista abilitato)
+- [ ] **Cablaggio fisico**: verificare con tester continuità NO/NC/COM su CH1 e CH2
+  prima di collegare la pompa a 220VAC. CH2 è la ridondanza di CH1: contatti NO
+  in serie consigliati (vedi sezione fail-safe). Coinvolgere elettricista abilitato.
 - [ ] **Flash size**: verificare con `esptool.py chip_id` che la board abbia effettivamente
   8MB flash. Se 4MB: cambiare `platformio.ini` → `flash_size=4MB`, `partitions=default.csv`
 - [ ] **AEDT**: aggiornare `NTP_TZ_OFFSET` (o sostituire con timezone POSIX) per DST

@@ -4,3 +4,5 @@ node_modules/
 
 # Credenziali reali — NON committare mai
 src/config.h
+.claude/
+Screenshot*.png
