@@ -8,6 +8,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
 #include <atomic>
 
 // ---------------------------------------------------------------------------
@@ -173,8 +174,12 @@ static void _doCheck() {
     _status = "Checking...";
     Serial.println("[OTA] Check " + _url + "/version.txt");
 
+    // Cache-buster: raw.githubusercontent.com (CDN Fastly) tiene i file in
+    // cache ~5 min. Una query string unica forza il fetch della versione fresca.
+    String bust = "?nc=" + String((uint32_t)millis()) + String((uint32_t)esp_random());
+
     String remoteVer;
-    if (!_httpGetText(_url + "/version.txt", remoteVer)) {
+    if (!_httpGetText(_url + "/version.txt" + bust, remoteVer)) {
         Serial.println("[OTA] " + _status);
         return;
     }
@@ -198,7 +203,7 @@ static void _doCheck() {
     // a riposo, ma meglio spegnerla in modo ordinato prima)
     setPumpAllowed(false);
 
-    if (_downloadAndFlash(_url + "/firmware.bin")) {
+    if (_downloadAndFlash(_url + "/firmware.bin" + bust)) {
         _status = "Success - rebooting";
         addLogEntry(("OTA: success, rebooting to v" + remoteVer).c_str());
         Serial.println("[OTA] Success — riavvio in 2s");
