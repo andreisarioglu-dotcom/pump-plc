@@ -1,202 +1,125 @@
+// PUMP-PLC 2.0.0 — tank pump controller (Waveshare ESP32-S3-Relay-6CH)
+//
+//   level emails (Gasbot) ─┐
+//   Zeus (commands, settings, report) ─┼─► control.cpp ─► relay CH1 + CH2
+//   own page / email commands ─┘
+//
+// The pump is OFF at power-on and after every restart, and no run lasts longer than the run limit.
 #include <Arduino.h>
-#include <FastLED.h>
-#include <LittleFS.h>
+#include <WiFi.h>
+#include <esp_system.h>
 #include "pins.h"
 #include "config.h"
 #include "pump_controller.h"
 #include "alarm_io.h"
 #include "system_health.h"
+#include "store.h"
+#include "events.h"
+#include "control.h"
+#include "mailbox.h"
+#include "zeus_link.h"
 #include "web_server.h"
-#include "agbot_email_parser.h"
-#include "manual_command_email.h"
 #include "ntp_time.h"
 #include "wifi_manager.h"
 #include "ota_update.h"
-#include <WiFi.h>
 
-// ---------------------------------------------------------------------------
-// Prototipi
-// ---------------------------------------------------------------------------
-static void onWifiEvent(WiFiEvent_t event);
+static bool _wifiEverConnected = false;
+static bool _netReady = false;           // web server + clock started
+static bool _ipMailSent = false;
+static volatile bool _gotIp = false;
+static uint32_t _wifiDownSinceS = 0;
 
-// ---------------------------------------------------------------------------
-// Stato WiFi
-// ---------------------------------------------------------------------------
-static bool     _wifiEverConnected = false;
-static uint32_t _lastEmailCheck    = 0;
-static uint32_t _lastCleanup       = 0;
-// Alterna AgBot e manual command check: mai due sessioni IMAP back-to-back.
-// Ogni sessione può durare fino a 25s; due consecutive sfiorerebbero il WDT (30s).
-static bool     _emailPhaseAgbot   = true;
+static void onWifiEvent(WiFiEvent_t event) {
+    if (wifiManagerIsAPMode()) return;
+    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) { _gotIp = true; }
+    else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) { setWifiDown(true); WiFi.reconnect(); }
+}
 
-// ---------------------------------------------------------------------------
-// setup()
-// ---------------------------------------------------------------------------
+static const char* resetWhy() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "power on"; case ESP_RST_SW: return "restart"; case ESP_RST_PANIC: return "crash";
+        case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog (the program hung)";
+        case ESP_RST_BROWNOUT: return "low voltage"; default: return "reset";
+    }
+}
+
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println("\n=== PUMP-PLC avvio ===");
+    Serial.println("\n=== PUMP-PLC " FW_VERSION " ===");
 
-    // 1. LittleFS — usato da ESP Mail Client per cache timezone (tze.txt)
-    if (!LittleFS.begin(true)) {
-        Serial.println("[Boot] LittleFS mount fallito — tentativo format");
-        LittleFS.format();
-        LittleFS.begin(false);
-    }
-    {
-        File f = LittleFS.open("/tze.txt", "w");
-        if (f) { f.close(); Serial.println("[Boot] LittleFS OK"); }
-        else    { Serial.println("[Boot] LittleFS write fallito"); }
-    }
-
-    // 2. Pompa spenta prima di tutto il resto (fail-safe hardware garantito
-    //    dal contatto NO, ma questa chiamata imposta anche lo stato software)
-    pumpControllerInit();
-
-    // 3. Alarm IO (LED + buzzer)
+    pumpControllerInit();            // relays released before anything else
     alarmIoInit();
     beepBoot();
-
-    // 3. System health (watchdog software)
     systemHealthInit();
+    storeInit();
+    ctlInit();
+    mailInit();
+    otaInit();                       // may go back to the previous firmware right here
 
-    // 3b. AgBot parser (soglie NVS + warning placeholder domain)
-    agbotParserInit();
+    evAdd("boot", "restart", String("started, firmware " FW_VERSION ", ") + resetWhy() +
+          (ctlWasRunningAtRestart() ? ". The pump was ON before: it is OFF now" : ""), 0);
 
-    // 3c. Mittente autorizzato comandi email (NVS, default EMAIL_OWNER)
-    manualCommandEmailInit();
-
-    // 4. WiFi — STA con credenziali NVS/config.h; se fallisce (rete non
-    //    trovata o password sbagliata) → AP di provisioning con captive portal
     WiFi.onEvent(onWifiEvent);
     if (!wifiManagerConnect()) {
-        setSystemState(STATE_WIFI_RECONNECTING);   // LED viola lampeggiante
+        setWifiDown(true);
         wifiManagerStartAP();
-        addLogEntry("WiFi failed - AP provisioning active");
-        Serial.println("Boot in AP provisioning. Pompa OFF, web server principale non avviato.");
-        Serial.println("Comandi Serial (test hardware): r1on / r1off / status");
-        return;   // il resto dell'init richiede la rete; loop() gestisce il portal
+        addLogEntry("No WiFi: setup network PUMP-PLC-SETUP is up");
     }
-
-    // 5. NTP (solo se già connesso; altrimenti si avvia nell'evento GOT_IP)
-    if (WiFi.status() == WL_CONNECTED) {
-        ntpInit();
-    }
-
-    // 6. Web server
-    webServerInit();
-
-    // 7. OTA remoto (pull HTTPS — impostazioni NVS/dashboard)
-    otaInit();
-
-    // Sistema pronto — entra in AUTO (pompa OFF, aspetta eventi AgBot)
     setSystemState(STATE_AUTO);
-    addLogEntry("System started");
-    Serial.println("Boot completo. IP: " + WiFi.localIP().toString());
-    Serial.println("Comandi Serial (test hardware): r1on / r1off / status");
 }
 
-// ---------------------------------------------------------------------------
-// loop()
-// ---------------------------------------------------------------------------
+static void startNetworkServices() {
+    if (_netReady) return;
+    _netReady = true;
+    ntpInit();
+    webServerInit();
+    Serial.println("Ready: http://" + WiFi.localIP().toString());
+}
+
 void loop() {
-    // Watchdog software reset + controllo STALE_DATA + timeout MANUAL
     systemHealthUpdate();
-
-    // LED e buzzer in base allo stato corrente
     alarmIoUpdate();
+    ctlProcess();                    // timers and the run limit work with or without network
+    otaProcess();                    // trial timeout must run in setup-network mode too
 
-    // AP provisioning: DNS captive portal + reboot differito + retry STA.
-    // In questa modalità il web server principale non è avviato: solo il
-    // portal, il watchdog e i comandi Serial restano attivi. Pompa OFF.
-    if (wifiManagerIsAPMode()) {
-        wifiManagerProcess();
-    } else {
-        // Comandi dalla dashboard web (flag settati dai callback async)
-        webServerProcess();
-        // OTA remoto: check periodico + richieste manuali dalla dashboard
-        otaProcess();
+    if (wifiManagerIsAPMode()) { wifiManagerProcess(); delay(10); return; }
+
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (up && (_gotIp || !_netReady)) {
+        _gotIp = false;
+        if (isWifiDown() && _wifiEverConnected) evAdd("error", "restart", "WiFi was down for " + String((uptimeS() - _wifiDownSinceS) / 60) + " min");
+        setWifiDown(false); _wifiEverConnected = true;
+        ledFlashWifiOk();
+        startNetworkServices();
+        zeusPollSoon();
+    }
+    if (!up) {
+        if (!isWifiDown() || _wifiDownSinceS == 0) _wifiDownSinceS = uptimeS();
+        setWifiDown(true);
+    }
+    if (_netReady) webServerProcess();
+
+    if (up) {
+        // the address of the page, once per start (1.x sent it at every WiFi reconnection)
+        if (!_ipMailSent && ntpIsSynced() && cfg().notify.length()) {
+            _ipMailSent = true;
+            mailQueue(cfg().notify, "PUMP-PLC online: http://" + WiFi.localIP().toString(),
+                      String("The pump controller started (") + resetWhy() + ").\n\n" + ctlStatusText());
+        }
+        zeusLinkProcess();
+        mailProcess();
     }
 
-    // Polling email — AgBot e manual command alternati ogni EMAIL_POLL_INTERVAL_MS.
-    // Una sola sessione IMAP per ciclo: evita di avvicinare il WDT hardware (30s).
-    // Escluso in AP provisioning (nessun init completo del sistema).
-    if (!wifiManagerIsAPMode() && WiFi.status() == WL_CONNECTED) {
-        if (millis() - _lastEmailCheck > EMAIL_POLL_INTERVAL_MS) {
-            _lastEmailCheck = millis();
-            if (_emailPhaseAgbot) {
-                agbotEmailCheck();
-            } else {
-                manualCommandEmailCheck();
-            }
-            _emailPhaseAgbot = !_emailPhaseAgbot;
-        }
-        // Pulizia email vecchie (>30gg) — una volta ogni ora
-        if (millis() - _lastCleanup > 60UL * 60UL * 1000UL) {
-            _lastCleanup = millis();
-            deleteOldEmails();
-        }
-    }
-
-    // Comandi Serial per test hardware (utile durante commissioning)
     if (Serial.available()) {
-        String cmd = Serial.readStringUntil('\n');
-        cmd.trim();
-        if (cmd == "r1on") {
-            setPumpAllowed(true);
-            Serial.println("Serial: pompa ON");
-        } else if (cmd == "r1off") {
-            setPumpAllowed(false);
-            Serial.println("Serial: pompa OFF");
-        } else if (cmd == "status") {
-            Serial.printf("Pompa: %s | Stato: %s | Uptime: %lus\n",
-                isPumpAllowed() ? "ON" : "OFF",
-                systemStateToString(getSystemState()),
-                millis() / 1000);
-        } else if (cmd.startsWith("agbot_test ")) {
-#ifdef DEBUG_AGBOT
-            agbotTestInject(cmd.substring(11));
-#else
-            Serial.println("DEBUG_AGBOT non definito — aggiungilo in config.h per abilitare");
-#endif
-        } else if (cmd.length() > 0) {
-            Serial.println("Comandi: r1on / r1off / status / agbot_test <pct|bad>");
-        }
+        String cmd = Serial.readStringUntil('\n'); cmd.trim();
+        if (cmd == "r1on") Serial.println(ctlOn(SRC_SERIAL));
+        else if (cmd == "r1off") Serial.println(ctlOff(SRC_SERIAL));
+        else if (cmd == "auto") Serial.println(ctlAuto(SRC_SERIAL));
+        else if (cmd == "status") { Serial.println(ctlStatusText()); Serial.println("Zeus: " + zeusLinkStatus() + "\nMailbox: " + mailStatus() + "\nUpdate: " + otaGetStatus()); }
+        else if (cmd.startsWith("level ")) ctlLevel(cmd.substring(6).toInt(), 0, true);     // bench test: level 58
+        else if (cmd.startsWith("link ")) Serial.println(zeusSetLink(cmd.substring(5)) ? "link saved" : "not a link code");
+        else if (cmd.length()) Serial.println("Commands: r1on · r1off · auto · status · level <pct> · link <code>");
     }
-
     delay(10);
-}
-
-// ---------------------------------------------------------------------------
-// WiFi helpers
-// ---------------------------------------------------------------------------
-static void onWifiEvent(WiFiEvent_t event) {
-    // In AP provisioning gli eventi STA (disconnect da retry con password
-    // errata, scan, ecc.) non devono toccare lo stato sistema né riconnettere:
-    // se ne occupa wifiManagerProcess().
-    if (wifiManagerIsAPMode()) return;
-
-    switch (event) {
-        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            _wifiEverConnected = true;
-            if (getSystemState() == STATE_WIFI_RECONNECTING) {
-                setSystemState(STATE_AUTO);
-                addLogEntry("WiFi reconnected");
-            }
-            ledFlashWifiOk();   // ciano fisso 2s: connessione riuscita
-            ntpInit();
-            Serial.println("WiFi connesso: " + WiFi.localIP().toString());
-            break;
-
-        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            if (_wifiEverConnected && getSystemState() != STATE_STALE_DATA) {
-                setSystemState(STATE_WIFI_RECONNECTING);
-                addLogEntry("WiFi disconnected - reconnecting");
-            }
-            WiFi.reconnect();
-            break;
-
-        default:
-            break;
-    }
 }

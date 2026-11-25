@@ -1,8 +1,14 @@
 .pio/
 .vscode/
 node_modules/
+.DS_Store
+**/.fuse_hidden*
 
 # Credenziali reali — NON committare mai
 src/config.h
 .claude/
 Screenshot*.png
+
+# copy of the 1.0.2 sources (holds config.h) and the private LAN update server
+backup-v1.0.2/
+ota-private/

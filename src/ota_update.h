@@ -1,38 +1,31 @@
 #pragma once
 #include <Arduino.h>
 
-// ============================================================================
-// ota_update — aggiornamento firmware REMOTO via HTTPS pull.
+// Firmware updates pulled from GitHub over HTTPS (no open port, works from any network).
 //
-// Il PLC controlla periodicamente (e su richiesta dalla dashboard) un URL
-// base configurabile:
-//     <base>/version.txt   — una riga con la versione remota (es. "1.0.1")
-//     <base>/firmware.bin  — il binario compilato (pio run → firmware.bin)
-// Se la versione remota è diversa da FW_VERSION, scarica il .bin nello slot
-// OTA inattivo (partizioni default_8MB.csv: ota_0/ota_1) e riavvia.
+//   <url>/version.txt    line 1: version ("2.0.1")   line 2: MD5 of firmware.bin   line 3: its size in bytes
+//   <url>/firmware.bin   the PUBLIC build (env "ota": no password inside, see public_build.h)
 //
-// Funziona da QUALSIASI rete: è il dispositivo che esce verso internet in
-// HTTPS — nessuna porta aperta sul router, nessuna VPN.
-//
-// Hosting consigliato: repo GitHub pubblico, URL raw:
-//     https://raw.githubusercontent.com/<user>/<repo>/main/ota
-//
-// Sicurezza: prima del download la pompa viene forzata OFF; al riavvio i relè
-// tornano fisicamente a riposo (pompa OFF) come per qualsiasi reboot.
-// Impostazioni in NVS namespace "ota" (url, check_h, enabled) — dashboard web.
-// ============================================================================
+// What changed from 1.x, where the update never arrived:
+//   - on by default, with the GitHub address built in (1.x: off and empty until typed on the page)
+//   - installs only a HIGHER version (1.x installed anything different: it would have downgraded)
+//   - the download is checked (size + MD5) before it is accepted
+//   - a new firmware runs on trial: if it does not get back on the network within 10 minutes, or
+//     restarts 4 times, the controller goes back to the previous firmware by itself
+//   - never while the pump is running
+void otaInit();                 // setup(), before WiFi: trial bookkeeping
+void otaProcess();              // every loop(); returns quickly unless a check is due
 
-void otaInit();          // carica impostazioni NVS (chiamare in setup())
-void otaProcess();       // chiamare nel loop(): check periodico + manuale
+void   otaRequestCheck();       // check at the next pass (page of the controller)
+// Checks now (blocking, a few seconds). install=false only looks. *willInstall = a newer version is there.
+// byHand = a person asked: a version that was rolled back before may be tried again.
+String otaCheck(bool install, bool* willInstall = nullptr, bool byHand = false);
+void   otaInstallPending();     // after otaCheck(false) found one: install it now (reboots on success)
 
-// Async-safe (chiamabile da handler web): richiede un check al prossimo loop
-void otaRequestCheck();
+void   otaNetworkProven();      // somebody reached the internet (Zeus poll): a firmware on trial is kept
 
-// Impostazioni (per web_server)
-String otaGetUrl();
-int    otaGetCheckHours();
-bool   otaGetEnabled();
-bool   otaSetSettings(const String& url, int checkHours, bool enabled);
-
-// Stato ultimo check per la UI ("Idle", "Up to date", "Failed: ...", ecc.)
 String otaGetStatus();
+String otaGetUrl();
+bool   otaSetUrl(const String& url);   // "" = back to the built-in GitHub address
+bool   otaOnTrial();
+String otaNote();               // last update story ("2.0.1 installed over 2.0.0", "2.0.1 rolled back: …")

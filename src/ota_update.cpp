@@ -1,242 +1,221 @@
 #include "ota_update.h"
 #include "pump_controller.h"
 #include "system_health.h"
+#include "control.h"
+#include "events.h"
+#include "store.h"
+#include "text_parse.h"
 #include "config.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Update.h>
 #include <Preferences.h>
+#include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
 #include <atomic>
 
-// ---------------------------------------------------------------------------
-// Stato
-// ---------------------------------------------------------------------------
-static Preferences      _otaPrefs;
-static String           _url;                 // base URL (senza slash finale)
-static int              _checkHours = 6;
-static bool             _enabled    = false;
-static String           _status     = "Idle";
-static uint32_t         _lastCheckMs = 0;
-static bool             _firstCheckDone = false;
+// The Arduino core marks a freshly booted image valid by itself unless this returns true. We decide
+// (otaNetworkProven / trial timeout), so a bootloader with rollback support also reverts a crash loop.
+extern "C" bool verifyRollbackLater() { return true; }
+
+#define OTA_TRIAL_S       (10UL * 60UL)
+#define OTA_MAX_BOOTS     4
+#define OTA_FIRST_CHECK_S 90
+#define OTA_CHECK_EVERY_S (6UL * 3600UL)
+#define OTA_RETRY_BUSY_S  (30UL * 60UL)
+
+static String _url, _status = "not checked yet", _note;
+static bool   _trial = false; static String _prevLabel, _fromVer;
 static std::atomic<bool> _checkRequested(false);
+static uint32_t _nextCheckS = OTA_FIRST_CHECK_S;
+static String _pendVer, _pendMd5; static int _pendSize = 0;
 
-#define OTA_FIRST_CHECK_DELAY_MS  (60UL * 1000UL)       // 1 min dopo il boot
-#define OTA_HTTP_TIMEOUT_MS       15000
-#define OTA_DOWNLOAD_TIMEOUT_MS   (5UL * 60UL * 1000UL) // 5 min max download
+static void prefsPut(const char* key, const String& v) { Preferences p; p.begin("ota", false); p.putString(key, v); p.end(); }
 
-// ---------------------------------------------------------------------------
-// NVS
-// ---------------------------------------------------------------------------
-void otaInit() {
-    _otaPrefs.begin("ota", true);
-    _url        = _otaPrefs.getString("url", OTA_MANIFEST_URL);
-    _checkHours = _otaPrefs.getInt("check_h", OTA_CHECK_INTERVAL_H);
-    _enabled    = _otaPrefs.getBool("enabled", false);
-    _otaPrefs.end();
+String otaGetStatus() { return _status; }
+String otaGetUrl()    { return _url; }
+bool   otaOnTrial()   { return _trial; }
+String otaNote()      { return _note; }
+void   otaRequestCheck() { _checkRequested = true; }
 
-    while (_url.endsWith("/")) _url.remove(_url.length() - 1);
-    if (_checkHours < 1 || _checkHours > 168) _checkHours = 6;
-
-    Serial.printf("[OTA] FW v%s — %s, check ogni %dh, url '%s'\n",
-                  FW_VERSION, _enabled ? "ENABLED" : "disabled",
-                  _checkHours, _url.c_str());
-}
-
-String otaGetUrl()        { return _url; }
-int    otaGetCheckHours() { return _checkHours; }
-bool   otaGetEnabled()    { return _enabled; }
-String otaGetStatus()     { return _status; }
-
-bool otaSetSettings(const String& url, int checkHours, bool enabled) {
-    String u = url;
-    u.trim();
+bool otaSetUrl(const String& in) {
+    String u = in; u.trim();
     while (u.endsWith("/")) u.remove(u.length() - 1);
-    if (checkHours < 1 || checkHours > 168) return false;
-    if (enabled && !u.startsWith("http")) return false;   // https consigliato
-    if (u.length() > 200) return false;
-
-    _url = u;
-    _checkHours = checkHours;
-    _enabled = enabled;
-
-    _otaPrefs.begin("ota", false);
-    _otaPrefs.putString("url", _url);
-    _otaPrefs.putInt("check_h", _checkHours);
-    _otaPrefs.putBool("enabled", _enabled);
-    _otaPrefs.end();
-    Serial.printf("[OTA] Settings: %s, %dh, '%s'\n",
-                  _enabled ? "enabled" : "disabled", _checkHours, _url.c_str());
+    if (u.length() && (!u.startsWith("https://") || u.length() > 200)) return false;
+    _url = u.length() ? u : String(OTA_DEFAULT_URL);
+    prefsPut("url2", u);
     return true;
 }
 
-void otaRequestCheck() { _checkRequested = true; }
+static void rollback(const char* why) {
+    Serial.printf("[OTA] going back to %s (fw %s): %s\n", _prevLabel.c_str(), _fromVer.c_str(), why);
+    Preferences p; p.begin("ota", false);
+    p.putBool("trial", false);
+    p.putString("note", String(FW_VERSION) + " rolled back to " + _fromVer + ": " + why);
+    p.putString("skip", FW_VERSION);     // do not install this same version again by itself
+    p.putBool("enabled", false);         // 1.x reads this key: stops it from installing the same file in a loop
+    p.putString("boot_ver", _fromVer);
+    p.end();
+    const esp_partition_t* prev = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, _prevLabel.c_str());
+    if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) { setPumpAllowed(false); delay(300); ESP.restart(); }
+    Serial.println("[OTA] cannot select the previous firmware: staying on this one");
+    _trial = false;
+}
 
-// ---------------------------------------------------------------------------
-// HTTP helpers
-// ---------------------------------------------------------------------------
-static bool _httpGetText(const String& url, String& out) {
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setTimeout(OTA_HTTP_TIMEOUT_MS);
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    if (!http.begin(client, url)) return false;
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) {
-        _status = "Failed: HTTP " + String(code) + " on version.txt";
-        http.end();
-        return false;
+void otaInit() {
+    Preferences p; p.begin("ota", false);
+    String u = p.getString("url2", "");
+    _url  = u.length() ? u : String(OTA_DEFAULT_URL);
+    _note = p.getString("note", "");
+    _trial = p.getBool("trial", false);
+    _prevLabel = p.getString("prev", ""); _fromVer = p.getString("from", "");
+    String bootVer = p.getString("boot_ver", "");
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    String runLabel = run ? run->label : "";
+
+    if (_trial && runLabel == _prevLabel) {              // the bootloader already went back
+        _trial = false; p.putBool("trial", false);
+        _note = "new firmware did not start; back on " + String(FW_VERSION); p.putString("note", _note);
     }
-    out = http.getString();
-    http.end();
-    out.trim();
-    // version.txt: considera solo la prima riga
-    int nl = out.indexOf('\n');
-    if (nl >= 0) out = out.substring(0, nl);
-    out.trim();
+    if (!_trial && bootVer.length() && bootVer != FW_VERSION && esp_reset_reason() == ESP_RST_SW) {
+        // Updated by a firmware that does not arm the trial (1.x): arm it now, the other slot is the way back.
+        const esp_partition_t* other = esp_ota_get_next_update_partition(NULL);
+        esp_app_desc_t desc;
+        if (other && run && other != run && esp_ota_get_partition_description(other, &desc) == ESP_OK) {
+            _trial = true; _prevLabel = other->label; _fromVer = bootVer;
+            p.putBool("trial", true); p.putString("prev", _prevLabel); p.putString("from", _fromVer); p.putUChar("boots", 0);
+        }
+    }
+    uint8_t boots = 0;
+    if (_trial) { boots = p.getUChar("boots", 0) + 1; p.putUChar("boots", boots); }
+    if (bootVer != FW_VERSION) p.putString("boot_ver", FW_VERSION);
+    p.end();
+
+    if (!_trial) { esp_ota_mark_app_valid_cancel_rollback(); }
+    else {
+        Serial.printf("[OTA] fw %s on trial (boot %u of %u), previous %s in %s\n", FW_VERSION, boots, OTA_MAX_BOOTS, _fromVer.c_str(), _prevLabel.c_str());
+        if (boots > OTA_MAX_BOOTS) rollback("restarted too often before reaching the network");
+    }
+    Serial.printf("[OTA] fw %s, updates from %s\n", FW_VERSION, _url.c_str());
+}
+
+void otaNetworkProven() {
+    if (!_trial) return;
+    _trial = false;
+    esp_ota_mark_app_valid_cancel_rollback();
+    _note = String(FW_VERSION) + " installed over " + _fromVer;
+    Preferences p; p.begin("ota", false); p.putBool("trial", false); p.putString("note", _note); p.end();
+    evAdd("update", "update", _note);
+}
+
+// ---------------------------------------------------------------------------------------------
+static bool httpText(const String& url, String& out, String& err) {
+    esp_task_wdt_reset();
+    WiFiClientSecure c; c.setInsecure(); c.setTimeout(12);
+    HTTPClient h; h.setTimeout(12000); h.setReuse(false);
+    h.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!h.begin(c, url)) { err = "bad address"; return false; }
+    int code = h.GET();
+    if (code != 200) { err = code > 0 ? "HTTP " + String(code) : "no connection (" + String(code) + ")"; h.end(); return false; }
+    out = h.getString();
+    h.end();
     return true;
 }
 
-// Scarica <url> e lo scrive nello slot OTA inattivo. true = ok (poi reboot).
-static bool _downloadAndFlash(const String& url) {
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setTimeout(OTA_HTTP_TIMEOUT_MS);
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    if (!http.begin(client, url)) { _status = "Failed: bad firmware URL"; return false; }
-
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) {
-        _status = "Failed: HTTP " + String(code) + " on firmware.bin";
-        http.end();
-        return false;
+static String flashFrom(const String& url, const String& md5, int expectSize) {
+    WiFiClientSecure c; c.setInsecure(); c.setTimeout(15);
+    HTTPClient h; h.setTimeout(15000); h.setReuse(false);
+    h.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!h.begin(c, url)) return "bad address";
+    int code = h.GET();
+    if (code != 200) { String e = "firmware.bin: HTTP " + String(code); h.end(); return e; }
+    int len = h.getSize();
+    if (len <= 0) { h.end(); return "firmware.bin: size not given"; }
+    if (expectSize > 0 && len != expectSize) { h.end(); return "firmware.bin is " + String(len) + " bytes, version.txt says " + String(expectSize) + " (GitHub still serving the old file? try again in 5 min)"; }
+    if (!Update.begin(len)) { h.end(); return String("no room: ") + Update.errorString(); }
+    if (md5.length() == 32) Update.setMD5(md5.c_str());
+    WiFiClient* s = h.getStreamPtr(); static uint8_t buf[2048]; int got = 0; uint32_t lastData = millis();
+    while (got < len) {
+        esp_task_wdt_reset();
+        size_t av = s->available();
+        if (av) {
+            int r = s->readBytes(buf, min(av, sizeof(buf)));
+            if (r > 0) { if (Update.write(buf, r) != (size_t)r) { Update.abort(); h.end(); return String("write: ") + Update.errorString(); } got += r; lastData = millis(); }
+        } else if (!s->connected() || millis() - lastData > 20000) break;
+        else delay(2);
     }
-
-    int len = http.getSize();   // -1 se chunked
-    if (!Update.begin(len > 0 ? (size_t)len : UPDATE_SIZE_UNKNOWN)) {
-        _status = "Failed: not enough OTA space";
-        http.end();
-        return false;
-    }
-
-    WiFiClient* stream = http.getStreamPtr();
-    uint8_t buf[1024];
-    size_t written = 0;
-    uint32_t t0 = millis();
-    uint32_t lastData = millis();
-
-    while (http.connected() && (len < 0 || (int)written < len)) {
-        if (millis() - t0 > OTA_DOWNLOAD_TIMEOUT_MS) {
-            _status = "Failed: download timeout";
-            Update.abort(); http.end(); return false;
-        }
-        esp_task_wdt_reset();   // download lungo: tieni vivo il watchdog
-
-        size_t avail = stream->available();
-        if (avail == 0) {
-            if (millis() - lastData > OTA_HTTP_TIMEOUT_MS) {
-                _status = "Failed: stream stalled";
-                Update.abort(); http.end(); return false;
-            }
-            delay(10);
-            continue;
-        }
-        lastData = millis();
-        size_t n = stream->readBytes(buf, min(avail, sizeof(buf)));
-        if (n > 0 && Update.write(buf, n) != n) {
-            _status = "Failed: flash write error";
-            Update.abort(); http.end(); return false;
-        }
-        written += n;
-        if (len < 0 && !http.connected()) break;   // chunked: fine stream
-    }
-    http.end();
-
-    if (!Update.end(true)) {   // true = accetta anche UPDATE_SIZE_UNKNOWN
-        _status = "Failed: " + String(Update.errorString());
-        return false;
-    }
-    Serial.printf("[OTA] Flash OK: %u byte\n", (unsigned)written);
-    return true;
+    h.end();
+    if (got != len) { Update.abort(); return "download cut at " + String(got) + " of " + String(len) + " bytes"; }
+    if (!Update.end()) return String("file check failed: ") + Update.errorString();     // MD5 mismatch lands here
+    return "";
 }
 
-// ---------------------------------------------------------------------------
-// Check completo (bloccante — chiamato solo dal loop)
-// ---------------------------------------------------------------------------
-static void _doCheck() {
-    if (_url.length() == 0) { _status = "No URL configured"; return; }
-    if (WiFi.status() != WL_CONNECTED) { _status = "No WiFi"; return; }
-
-    _status = "Checking...";
-    Serial.println("[OTA] Check " + _url + "/version.txt");
-
-    // Cache-buster: raw.githubusercontent.com (CDN Fastly) tiene i file in
-    // cache ~5 min. Una query string unica forza il fetch della versione fresca.
-    String bust = "?nc=" + String((uint32_t)millis()) + String((uint32_t)esp_random());
-
-    String remoteVer;
-    if (!_httpGetText(_url + "/version.txt" + bust, remoteVer)) {
-        Serial.println("[OTA] " + _status);
-        return;
+String otaCheck(bool install, bool* willInstall, bool byHand) {
+    if (willInstall) *willInstall = false;
+    _pendVer = "";
+    if (WiFi.status() != WL_CONNECTED) return _status = "no WiFi";
+    String bust = "?nc=" + String((uint32_t)esp_random());      // GitHub's CDN keeps files for 5 minutes
+    String txt, err;
+    if (!httpText(_url + "/version.txt" + bust, txt, err)) return _status = "check failed: " + err;
+    otaNetworkProven();                                           // reached the internet: a trial firmware is good
+    txt.replace("\r", "");
+    String lines[3]; int n = 0, start = 0;
+    while (n < 3 && start <= (int)txt.length()) {
+        int nl = txt.indexOf('\n', start);
+        lines[n] = nl < 0 ? txt.substring(start) : txt.substring(start, nl);
+        lines[n].trim(); n++;
+        if (nl < 0) break;
+        start = nl + 1;
     }
-    if (remoteVer.length() == 0 || remoteVer.length() > 32) {
-        _status = "Failed: invalid version.txt";
-        return;
-    }
-
-    if (remoteVer == FW_VERSION) {
-        _status = "Up to date (v" + String(FW_VERSION) + ")";
-        Serial.println("[OTA] " + _status);
-        return;
-    }
-
-    // Versione diversa → aggiorna
-    _status = "Updating to v" + remoteVer + "...";
-    addLogEntry(("OTA: updating v" + String(FW_VERSION) + " -> v" + remoteVer).c_str());
-    Serial.println("[OTA] " + _status);
-
-    // Sicurezza: pompa OFF prima del flash (il reboot la lascerebbe comunque
-    // a riposo, ma meglio spegnerla in modo ordinato prima)
-    setPumpAllowed(false);
-
-    if (_downloadAndFlash(_url + "/firmware.bin" + bust)) {
-        _status = "Success - rebooting";
-        addLogEntry(("OTA: success, rebooting to v" + remoteVer).c_str());
-        Serial.println("[OTA] Success — riavvio in 2s");
-        delay(2000);
-        ESP.restart();
-    } else {
-        addLogEntry(("OTA failed: " + _status).c_str());
-        Serial.println("[OTA] " + _status);
-    }
+    String ver = lines[0];
+    if (ver.length() == 0 || ver.length() > 20 || !isDigit(ver[0])) return _status = "check failed: version.txt is not a version";
+    if (tpCompareVersions(ver.c_str(), FW_VERSION) <= 0) return _status = "up to date (" FW_VERSION ", GitHub has " + ver + ")";
+    Preferences p; p.begin("ota", true); String skip = p.getString("skip", ""); p.end();
+    if (skip == ver && !byHand) return _status = ver + " was tried and rolled back: not installed again by itself";
+    _pendVer = ver; _pendMd5 = lines[1].length() == 32 ? lines[1] : String(""); _pendSize = lines[2].toInt();
+    if (willInstall) *willInstall = true;
+    if (!install) return _status = ver + " available";
+    otaInstallPending();
+    return _status;
 }
 
-// ---------------------------------------------------------------------------
-// otaProcess — dal loop()
-// ---------------------------------------------------------------------------
+void otaInstallPending() {
+    if (_pendVer.length() == 0) return;
+    if (isPumpAllowed()) { _status = _pendVer + " available: waiting for the pump to stop"; return; }
+    String ver = _pendVer; _pendVer = "";
+    _status = "installing " + ver;
+    evAdd("update", "update", "installing " + ver + " over " FW_VERSION);
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    String err = flashFrom(_url + "/firmware.bin?nc=" + String((uint32_t)esp_random()), _pendMd5, _pendSize);
+    if (err.length()) { _status = "update failed: " + err; evAdd("error", "update", ver + ": " + err); return; }
+    Preferences p; p.begin("ota", false);
+    p.putBool("trial", true); p.putUChar("boots", 0);
+    p.putString("prev", run ? run->label : ""); p.putString("from", FW_VERSION);
+    p.remove("skip");
+    p.end();
+    Serial.println("[OTA] installed, restarting on trial");
+    delay(800);
+    ESP.restart();
+}
+
 void otaProcess() {
-    // Check manuale richiesto dalla dashboard
-    if (_checkRequested.exchange(false)) {
-        _doCheck();
-        _lastCheckMs = millis();
-        _firstCheckDone = true;
+    uint32_t now = uptimeS();
+    if (_trial && now > OTA_TRIAL_S) { rollback("no network within 10 minutes"); return; }
+
+    bool manual = _checkRequested.exchange(false);
+    if (!manual && !(now >= _nextCheckS)) return;
+    if (WiFi.status() != WL_CONNECTED) { if (!manual) _nextCheckS = now + 60; return; }
+    _nextCheckS = now + OTA_CHECK_EVERY_S;
+    bool newer = false;
+    bool mayInstall = manual || cfg().otaAuto;
+    otaCheck(false, &newer, manual);
+    if (!newer || !mayInstall) return;
+    if (isPumpAllowed()) {
+        _status = _pendVer + " available: waiting for the pump to stop";
+        _nextCheckS = now + OTA_RETRY_BUSY_S;
         return;
     }
-
-    if (!_enabled) return;
-
-    // Primo check automatico 1 min dopo il boot, poi ogni _checkHours ore
-    uint32_t interval = _firstCheckDone
-        ? (uint32_t)_checkHours * 3600000UL
-        : OTA_FIRST_CHECK_DELAY_MS;
-
-    if (millis() - _lastCheckMs > interval) {
-        _doCheck();
-        _lastCheckMs = millis();
-        _firstCheckDone = true;
-    }
+    otaInstallPending();
 }

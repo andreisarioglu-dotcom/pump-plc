@@ -91,6 +91,7 @@ void ledFlashWifiOk() {
 
 void alarmIoUpdate() {
     SystemState state  = getSystemState();
+    if (isWifiDown()) state = STATE_WIFI_RECONNECTING;   // 2.0.0: no WiFi is a flag, not a mode
     bool        pumpOn = isPumpAllowed();
     uint32_t    now    = millis();
 

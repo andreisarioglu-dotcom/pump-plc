@@ -28,6 +28,9 @@
 #define EMAIL_SMTP_PORT    465
 #define EMAIL_ADDRESS      "Your_email@gmail.com"
 #define EMAIL_APP_PASSWORD "xxxx xxxx xxxx xxxx"   // app password Gmail (non la password normale)
+// Admin email (default — modificabile dalla dashboard, salvata in NVS):
+// UNICO mittente autorizzato per i comandi email E destinatario di
+// notifica IP al boot, conferme comandi e allarmi. Indirizzo completo con @.
 #define EMAIL_OWNER        "Your_email@gmail.com"
 
 // Mittente AgBot reale confermato 2026-07-06: notification@gasbot.io
@@ -70,6 +73,13 @@
 // OTA_MANIFEST_URL: URL base (default; modificabile da dashboard, salvato NVS)
 //   Deve servire <url>/version.txt e <url>/firmware.bin
 // =============================================================================
-#define FW_VERSION            "1.0.1"
+#define FW_VERSION            "2.0.0"
 #define OTA_MANIFEST_URL      ""     // es. "https://raw.githubusercontent.com/<user>/<repo>/main/ota"
 #define OTA_CHECK_INTERVAL_H  6
+
+// 2.0.0 — link to Zeus: paste the Link code from Zeus (Settings › Integrations › Pump controller),
+// or leave empty and paste it on the controller's own page.
+#define ZEUS_LINK_CODE ""
+
+// Keep this line last: it blanks every secret in the public (OTA) build and sets the 2.0.0 defaults.
+#include "public_build.h"

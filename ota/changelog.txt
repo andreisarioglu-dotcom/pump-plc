@@ -1,0 +1,22 @@
+v2.0.0 (2026-11-25) — rewritten
+
+- Linked to Zeus: the controller reports what it does (pump on/off with the reason,
+  tank level, restarts, problems) and takes on / off / automatic / timer orders and
+  its settings from Zeus (Settings > Integrations > Pump controller).
+- Level emails: only "is now NN%" is the level. The tank name ("... shed 70% = OF ...")
+  and other Gasbot notices are no longer read as a level. A level email older than
+  6 hours is recorded but does not switch the pump.
+- Email orders: only from the allowed senders, only when younger than 30 minutes,
+  the first order after a restart is no longer lost, other emails in the inbox are
+  left alone (1.x answered and archived every email it found).
+- No more "STALE_DATA" lock: Gasbot only writes when a threshold is crossed, so after
+  24 quiet hours 1.x refused every ON order until the next level email.
+- One run limit for everything: no run lasts longer than "Longest run", whatever
+  started it (1.x: a manual ON could run for ever once manual mode timed out).
+- Updates: on by default from GitHub, only to a higher version, download checked
+  (size + MD5), never while the pump runs, automatic return to the previous
+  firmware if the new one does not get back on the network.
+- No password inside the published firmware: WiFi, mailbox and page logins live in
+  the controller's own memory.
+- Clock: South Australian time with daylight saving (1.x was fixed at UTC+10).
+- "PUMP-PLC online" email once per start, not at every WiFi reconnection.

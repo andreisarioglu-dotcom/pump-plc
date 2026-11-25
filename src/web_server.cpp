@@ -1,440 +1,278 @@
 #include "web_server.h"
 #include "pump_controller.h"
 #include "system_health.h"
-#include "agbot_email_parser.h"
-#include "manual_command_email.h"
+#include "control.h"
+#include "store.h"
+#include "mailbox.h"
+#include "zeus_link.h"
 #include "ota_update.h"
-#include "ntp_time.h"
 #include "config.h"
 #include <ESPAsyncWebServer.h>
 #include <WiFi.h>
+#include <esp_system.h>
 #include <atomic>
 
 static AsyncWebServer _server(WEB_PORT);
-static std::atomic<int> _pendingCommand(0);  // 0=none 1=on 2=off 3=auto
-static uint32_t _manualCmdMs = 0;
+// orders from the page are run in loop(), never inside an async handler
+static std::atomic<int>  _pendingCommand(0);     // 0 none · 1 on · 2 off · 3 auto
+static std::atomic<long> _pendingMinutes(0);
+static std::atomic<bool> _pendingReboot(false);
+static String _sessionToken;                     // iOS Safari does not resend Basic Auth on fetch(): cookie instead
 
-// ---------------------------------------------------------------------------
-// HTML dashboard (singola pagina, mobile-first, dark theme)
-// ---------------------------------------------------------------------------
-static const char DASHBOARD_HTML[] PROGMEM = R"HTML(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+static const char DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PUMP-PLC</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;padding:12px;min-height:100vh}
-h1{font-size:1.1rem;color:#64748b;margin-bottom:12px;text-align:center;letter-spacing:.05em}
+body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;padding:12px;max-width:560px;margin:auto}
+h1{font-size:1rem;color:#64748b;margin-bottom:12px;text-align:center;letter-spacing:.05em}
 .card{background:#1e293b;border-radius:14px;padding:16px;margin-bottom:10px}
-.pump-val{text-align:center;font-size:3.5rem;font-weight:900;line-height:1.1}
-.p-on{color:#4ade80}.p-off{color:#f87171}
-.pump-mode{text-align:center;font-size:.9rem;color:#94a3b8;margin-top:4px}
-.m-manual{color:#fbbf24}.m-stale{color:#f87171;font-weight:700}
-.btn{display:block;width:100%;padding:14px;border:none;border-radius:10px;font-size:1rem;font-weight:700;cursor:pointer;margin:6px 0;letter-spacing:.04em;transition:opacity .15s}
+.pv{text-align:center;font-size:3.4rem;font-weight:900;line-height:1.1}
+.on{color:#4ade80}.off{color:#f87171}
+.pm{text-align:center;font-size:.9rem;color:#94a3b8;margin-top:4px}
+.btn{display:block;width:100%;padding:14px;border:0;border-radius:10px;font-size:1rem;font-weight:700;margin:6px 0;touch-action:manipulation}
 .btn:active{opacity:.75}
-.b-on{background:#4ade80;color:#052e16}.b-off{background:#f87171;color:#3b0005}.b-auto{background:#60a5fa;color:#0c1a33}
-.b-disabled{opacity:.35;pointer-events:none}
-.row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid #334155;font-size:.84rem}
-.row:last-child{border:none}
-.lbl{color:#64748b}.val{text-align:right;max-width:62%}
-.err{background:#7f1d1d;border-radius:8px;padding:10px;margin-top:8px;font-size:.8rem;line-height:1.5}
-.sec{font-size:.7rem;color:#475569;text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px}
-.log-line{font-size:.75rem;padding:3px 0;border-bottom:1px solid #1e293b;color:#64748b}
-.log-line:last-child{border:none}
-</style>
-</head>
-<body>
-<h1>PUMP-PLC</h1>
-
+.b1{background:#4ade80;color:#052e16}.b2{background:#f87171;color:#3b0005}.b3{background:#60a5fa;color:#0c1a33}.b4{background:#334155;color:#e2e8f0}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid #334155;font-size:.86rem}
+.row:last-child{border:0}
+.l{color:#94a3b8}.v{text-align:right;max-width:64%;overflow-wrap:anywhere}
+.sec{font-size:.72rem;color:#64748b;text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px}
+.warn{background:#78350f;border-radius:8px;padding:10px;margin-top:8px;font-size:.82rem;line-height:1.45}
+.log{font-size:.76rem;padding:4px 0;border-bottom:1px solid #263449;color:#94a3b8;overflow-wrap:anywhere}
+input,select{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:7px;font-size:16px;max-width:100%}
+input[type=number]{width:5rem;text-align:right}
+input.w{width:100%;margin-top:4px}
+small{color:#64748b;display:block;margin-top:2px;line-height:1.4}
+</style></head><body>
+<h1>PUMP-PLC <span id="fw"></span></h1>
+<div class="card"><div class="pv" id="pv">--</div><div class="pm" id="pm">--</div><div id="warn"></div></div>
 <div class="card">
-  <div class="pump-val" id="pv">--</div>
-  <div class="pump-mode" id="pm">--</div>
+  <button class="btn b1" onclick="cmd('on')">PUMP ON</button>
+  <button class="btn b2" onclick="cmd('off')">PUMP OFF</button>
+  <button class="btn b3" onclick="cmd('auto')">AUTOMATIC</button>
+  <div class="row"><span class="l">On for a set time</span><span class="v"><input id="mins" type="number" min="1" max="1440" placeholder="min"> <button class="btn b4" style="display:inline;width:auto;padding:8px 14px" onclick="timed()">Start</button></span></div>
 </div>
-
-<div class="card">
-  <button class="btn b-on"   id="b-on"   onclick="cmd('on')">PUMP ON</button>
-  <button class="btn b-off"  id="b-off"  onclick="cmd('off')">PUMP OFF</button>
-  <button class="btn b-auto" id="b-auto" onclick="cmd('auto')">AUTO MODE</button>
+<div class="card"><div class="sec">Now</div>
+  <div class="row"><span class="l">Tank level</span><span class="v" id="lv">--</span></div>
+  <div class="row"><span class="l">Zeus</span><span class="v" id="zs">--</span></div>
+  <div class="row"><span class="l">Mailbox</span><span class="v" id="ms">--</span></div>
+  <div class="row"><span class="l">WiFi</span><span class="v" id="wf">--</span></div>
+  <div class="row"><span class="l">Running since</span><span class="v" id="up">--</span></div>
+  <div class="row"><span class="l">Firmware update</span><span class="v" id="ot">--</span></div>
 </div>
-
-<div class="card">
-  <div class="sec">System status</div>
-  <div class="row"><span class="lbl">Last AgBot</span><span class="val" id="la">--</span></div>
-  <div class="row"><span class="lbl">WiFi RSSI</span><span class="val" id="ri">--</span></div>
-  <div class="row"><span class="lbl">Local IP</span><span class="val" id="ip">--</span></div>
-  <div class="row"><span class="lbl">Uptime</span><span class="val" id="up">--</span></div>
-  <div id="ec"></div>
+<div class="card"><div class="sec">Events</div><div id="lg"></div></div>
+<div class="card"><div class="sec">How the pump follows the level</div>
+  <div id="zn" class="warn" style="display:none;margin:0 0 8px">Linked to Zeus: change these in Zeus (Settings &rsaquo; Integrations &rsaquo; Pump controller). A change made here is replaced the next time they are saved in Zeus.</div>
+  <div class="row"><span class="l">Pump is for</span><span class="v"><select id="s-mode"><option value="fill">filling the tank</option><option value="drain">emptying the tank</option></select></span></div>
+  <div class="row"><span class="l">Low level</span><span class="v"><input id="s-low" type="number" min="1" max="99"> %</span></div>
+  <div class="row"><span class="l">High level</span><span class="v"><input id="s-high" type="number" min="1" max="99"> %</span></div>
+  <div class="row"><span class="l">Longest run</span><span class="v"><input id="s-max" type="number" min="1" max="72"> h</span></div>
+  <div class="row"><span class="l">Manual goes back to automatic after</span><span class="v"><input id="s-man" type="number" min="1" max="72"> h</span></div>
+  <div class="row"><span class="l">Level emails come from</span><span class="v"><input id="s-from" maxlength="64"></span></div>
+  <div class="row"><span class="l">Send notifications to</span><span class="v"><input id="s-notify" maxlength="80" type="email"></span></div>
+  <div class="row"><span class="l">Commands by email</span><span class="v"><input id="s-cmd" type="checkbox"></span></div>
+  <div><span class="l" style="font-size:.86rem">Who else may send commands</span><input class="w" id="s-senders" maxlength="300" placeholder="jim@farm.com, @farm.com.au"><small>The notification address can always send them. Everyone else is ignored.</small></div>
+  <div class="row"><span class="l">Install updates by itself</span><span class="v"><input id="s-ota" type="checkbox"></span></div>
+  <button class="btn b3" onclick="saveSettings()">Save</button>
 </div>
-
-<div class="card">
-  <div class="sec">Recent events</div>
-  <div id="lg"></div>
+<div class="card"><div class="sec">Link to Zeus</div>
+  <small>In Zeus: Settings &rsaquo; Integrations &rsaquo; Pump controller &rsaquo; Link code. Paste it here once.</small>
+  <input class="w" id="link" placeholder="https://...#...#pump_..." autocomplete="off">
+  <button class="btn b3" onclick="post('/api/link',{code:val('link')},'Link saved')">Save link</button>
 </div>
-
-<div class="card">
-  <div class="sec">AgBot Status</div>
-  <div class="row"><span class="lbl">Last reading</span><span class="val" id="ag-pct">--</span></div>
-  <div class="row"><span class="lbl">Last update</span><span class="val" id="ag-age">--</span></div>
-  <div class="row"><span class="lbl">Data status</span><span class="val" id="ag-fresh">--</span></div>
+<div class="card"><div class="sec">Mailbox of the controller (Gmail)</div>
+  <input class="w" id="m-addr" type="email" placeholder="address" autocomplete="off">
+  <input class="w" id="m-pass" type="password" placeholder="app password (empty = keep)" autocomplete="new-password">
+  <button class="btn b3" onclick="post('/api/mailbox',{addr:val('m-addr'),pass:val('m-pass')},'Mailbox saved')">Save mailbox</button>
 </div>
-
-<div class="card">
-  <div class="sec">AgBot Settings</div>
-  <div class="row"><span class="lbl">Low threshold (pump ON)</span><span class="val"><input id="ag-low" type="number" min="1" max="99" style="width:4rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px;text-align:right"> %</span></div>
-  <div class="row"><span class="lbl">High threshold (pump OFF)</span><span class="val"><input id="ag-high" type="number" min="1" max="99" style="width:4rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px;text-align:right"> %</span></div>
-  <div class="row"><span class="lbl">Pump ON max runtime</span><span class="val"><input id="ag-maxh" type="number" min="1" max="72" style="width:4rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px;text-align:right"> h</span></div>
-  <button class="btn b-auto" style="margin-top:8px" onclick="saveAgbotSettings()">Save Settings</button>
+<div class="card"><div class="sec">This page</div>
+  <input class="w" id="w-pass" type="password" placeholder="new password for this page (6+ characters)" autocomplete="new-password">
+  <button class="btn b4" onclick="post('/api/webpass',{pass:val('w-pass')},'Password changed: sign in again')">Change password</button>
+  <button class="btn b4" onclick="post('/api/ota/check',{},'Checking: the controller restarts if there is a newer firmware')">Check for a firmware update</button>
+  <button class="btn b4" onclick="if(confirm('Restart the controller? The pump goes OFF.'))post('/api/reboot',{},'Restarting')">Restart</button>
 </div>
-
-<div class="card">
-  <div class="sec">Email Settings</div>
-  <div class="row"><span class="lbl">Command sender<br><small style="color:#475569">commands accepted only from this address</small></span>
-    <span class="val"><input id="em-cmd" type="text" maxlength="64" style="width:11rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px"></span></div>
-  <div class="row"><span class="lbl">AgBot sender<br><small style="color:#475569">domain or address of level emails</small></span>
-    <span class="val"><input id="em-agbot" type="text" maxlength="64" style="width:11rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px"></span></div>
-  <button class="btn b-auto" style="margin-top:8px" onclick="saveEmailSettings()">Save Email Settings</button>
-</div>
-
-<div class="card">
-  <div class="sec">Firmware (Remote OTA)</div>
-  <div class="row"><span class="lbl">Current version</span><span class="val" id="ota-ver">--</span></div>
-  <div class="row"><span class="lbl">Status</span><span class="val" id="ota-status">--</span></div>
-  <div class="row"><span class="lbl">Update URL<br><small style="color:#475569">serves version.txt + firmware.bin</small></span>
-    <span class="val"><input id="ota-url" type="text" maxlength="200" style="width:11rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px"></span></div>
-  <div class="row"><span class="lbl">Check interval</span><span class="val"><input id="ota-h" type="number" min="1" max="168" style="width:4rem;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px;text-align:right"> h</span></div>
-  <div class="row"><span class="lbl">Auto update</span><span class="val"><input id="ota-en" type="checkbox"></span></div>
-  <button class="btn b-auto" style="margin-top:8px" onclick="saveOtaSettings()">Save OTA Settings</button>
-  <button class="btn b-on" style="margin-top:4px" onclick="otaCheckNow()">Check for Update Now</button>
-</div>
-
 <script>
-var stale=false;
-function cmd(a){
-  if(stale&&a!=='auto'){alert('Command rejected: STALE_DATA watchdog active.\nFix the AgBot connection problem before turning the pump on.');return;}
-  fetch('/api/pump/'+a,{method:'POST'}).then(r=>r.json()).then(update).catch(console.error);
-}
+function $(i){return document.getElementById(i)}
+function val(i){return $(i).value.trim()}
+function gj(u,o){o=o||{};o.cache='no-store';o.credentials='same-origin';return fetch(u,o).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j},function(){if(!r.ok)throw new Error('HTTP '+r.status);return {}})})}
+function post(u,d,okMsg){var b=new URLSearchParams(d);return gj(u,{method:'POST',body:b}).then(function(j){if(okMsg)alert(okMsg);refresh();load();return j}).catch(function(e){alert('Not saved: '+e.message)})}
+function cmd(a){gj('/api/pump/'+a,{method:'POST'}).then(function(){setTimeout(refresh,700)}).catch(function(e){alert(e.message)})}
+function timed(){var m=parseInt(val('mins'));if(!(m>=1&&m<=1440)){alert('Minutes: 1 to 1440');return}gj('/api/pump/on',{method:'POST',body:new URLSearchParams({minutes:m})}).then(function(){setTimeout(refresh,700)})}
+function age(s){if(s==null)return '';if(s<90)return s+' s';if(s<5400)return Math.round(s/60)+' min';if(s<172800)return Math.round(s/3600)+' h';return Math.round(s/86400)+' days'}
+function esc(t){var d=document.createElement('div');d.textContent=t;return d.innerHTML}
 function update(d){
-  stale=d.mode==='STALE_DATA';
-  var pv=document.getElementById('pv');
-  pv.textContent=d.pumpOn?'ON':'OFF';
-  pv.className='pump-val '+(d.pumpOn?'p-on':'p-off');
-  var pm=document.getElementById('pm');
-  pm.textContent=d.mode;
-  pm.className='pump-mode'+(d.mode==='MANUAL'?' m-manual':d.mode==='STALE_DATA'?' m-stale':'');
-  document.getElementById('la').textContent=d.lastAgbot||'None';
-  document.getElementById('ri').textContent=d.rssi+' dBm';
-  document.getElementById('ip').textContent=d.ip||'--';
-  document.getElementById('up').textContent=d.uptime;
-  document.getElementById('ec').innerHTML=(d.errors&&d.errors.length)?d.errors.map(e=>'<div class="err">⚠ '+e+'</div>').join(''):'';
-  document.getElementById('lg').innerHTML=(d.log&&d.log.length)?d.log.map(e=>'<div class="log-line">'+e+'</div>').join(''):'<div class="log-line" style="color:#1e3a5f">No events</div>';
-  ['b-on','b-off'].forEach(id=>{
-    var b=document.getElementById(id);
-    b.className=b.className.replace(' b-disabled','')+(stale?' b-disabled':'');
-  });
-  document.getElementById('ag-pct').textContent=d.agbot_never?'Never':d.agbot_pct+'%';
-  document.getElementById('ag-age').textContent=d.agbot_never?'Never':fmtAge(d.agbot_sec);
-  var agF=document.getElementById('ag-fresh');
-  agF.textContent=d.agbot_fresh?'Fresh':'STALE';
-  agF.style.color=d.agbot_fresh?'#4ade80':'#fbbf24';
+  $('fw').textContent=d.fw;
+  $('pv').textContent=d.pump?'ON':'OFF';$('pv').className='pv '+(d.pump?'on':'off');
+  $('pm').textContent=(d.mode==='MANUAL'?'Manual':'Automatic')+(d.pump?' · on for '+age(d.run_s):'')+(d.timer_s!=null?' · off in '+age(d.timer_s):'');
+  var w=[];
+  if(d.wifi_down)w.push('No WiFi right now.');
+  if(d.web_pw_default)w.push('This page still has the default password: change it below.');
+  if(!d.mail_set)w.push('Mailbox not set: the controller cannot read the tank level emails.');
+  if(d.was_running)w.push('The pump was ON when the controller last restarted. It is OFF now.');
+  if(d.ota_trial)w.push('New firmware on trial: it is kept once the controller reaches the internet.');
+  $('warn').innerHTML=w.map(function(x){return '<div class="warn">'+esc(x)+'</div>'}).join('');
+  $('lv').textContent=d.level==null?'no level email yet':d.level+'% · '+age(d.level_age_s)+' ago';
+  $('zs').textContent=d.zeus;$('ms').textContent=d.mail+(d.mail_box?' · '+d.mail_box:'');
+  $('wf').textContent=d.ssid+' · '+d.rssi+' dBm · '+d.ip;
+  $('up').textContent=age(d.up_s)+' ('+d.reset+')';
+  $('ot').textContent=d.ota+(d.ota_note?' · '+d.ota_note:'');
+  $('lg').innerHTML=(d.log||[]).map(function(e){return '<div class="log">'+esc(e)+'</div>'}).join('')||'<div class="log">Nothing yet</div>';
+  $('zn').style.display=d.zeus_linked?'block':'none';
 }
-function fmtAge(sec){
-  if(sec<0)return 'Never';
-  if(sec<60)return sec+'s ago';
-  if(sec<3600)return Math.floor(sec/60)+'min ago';
-  if(sec<86400)return Math.floor(sec/3600)+'h ago';
-  return Math.floor(sec/86400)+'d ago';
-}
-function loadAgbotSettings(){
-  fetch('/api/agbot/settings').then(r=>r.json()).then(d=>{
-    document.getElementById('ag-low').value=d.low_pct;
-    document.getElementById('ag-high').value=d.high_pct;
-    document.getElementById('ag-maxh').value=d.pump_max_h;
-  }).catch(console.error);
-}
-function saveAgbotSettings(){
-  var low=parseInt(document.getElementById('ag-low').value);
-  var high=parseInt(document.getElementById('ag-high').value);
-  var maxH=parseInt(document.getElementById('ag-maxh').value);
-  fetch('/api/agbot/settings?low_pct='+low+'&high_pct='+high+'&pump_max_h='+maxH,{method:'POST'})
-    .then(r=>r.json()).then(r=>{
-      if(r.ok){loadAgbotSettings();alert('Settings saved');}
-      else alert('Error: '+r.error);
-    }).catch(console.error);
-}
-function loadEmailSettings(){
-  fetch('/api/email/settings').then(r=>r.json()).then(d=>{
-    document.getElementById('em-cmd').value=d.cmd_from;
-    document.getElementById('em-agbot').value=d.agbot_from;
-  }).catch(console.error);
-}
-function saveEmailSettings(){
-  var cmd=encodeURIComponent(document.getElementById('em-cmd').value.trim());
-  var ag=encodeURIComponent(document.getElementById('em-agbot').value.trim());
-  fetch('/api/email/settings?cmd_from='+cmd+'&agbot_from='+ag,{method:'POST'})
-    .then(r=>r.json()).then(r=>{
-      if(r.ok){loadEmailSettings();alert('Email settings saved');}
-      else alert('Error: '+r.error);
-    }).catch(console.error);
-}
-function loadOtaSettings(){
-  fetch('/api/ota/settings').then(r=>r.json()).then(d=>{
-    document.getElementById('ota-ver').textContent='v'+d.version;
-    document.getElementById('ota-status').textContent=d.status;
-    document.getElementById('ota-url').value=d.url;
-    document.getElementById('ota-h').value=d.check_h;
-    document.getElementById('ota-en').checked=d.enabled;
-  }).catch(console.error);
-}
-function saveOtaSettings(){
-  var url=encodeURIComponent(document.getElementById('ota-url').value.trim());
-  var h=parseInt(document.getElementById('ota-h').value);
-  var en=document.getElementById('ota-en').checked?1:0;
-  fetch('/api/ota/settings?url='+url+'&check_h='+h+'&enabled='+en,{method:'POST'})
-    .then(r=>r.json()).then(r=>{
-      if(r.ok){loadOtaSettings();alert('OTA settings saved');}
-      else alert('Error: '+r.error);
-    }).catch(console.error);
-}
-function otaCheckNow(){
-  fetch('/api/ota/check',{method:'POST'}).then(r=>r.json()).then(r=>{
-    alert('Update check started. The device may reboot if an update is found.');
-    setTimeout(loadOtaSettings,4000);
-    setTimeout(loadOtaSettings,15000);
-  }).catch(console.error);
-}
-function refresh(){fetch('/api/status').then(r=>r.json()).then(update).catch(()=>{});}
-refresh();
-loadAgbotSettings();
-loadEmailSettings();
-loadOtaSettings();
-setInterval(refresh,5000);
-setInterval(loadOtaSettings,30000);
-</script>
-</body>
-</html>
-)HTML";
+function load(){gj('/api/settings').then(function(s){
+  $('s-mode').value=s.mode;$('s-low').value=s.low;$('s-high').value=s.high;$('s-max').value=s.max_h;$('s-man').value=s.manual_h;
+  $('s-from').value=s.level_from;$('s-notify').value=s.notify;$('s-cmd').checked=s.email_cmd;$('s-senders').value=s.senders;$('s-ota').checked=s.ota_auto;
+  $('m-addr').value=s.mail_box;
+}).catch(function(){setTimeout(load,2500)})}
+function saveSettings(){post('/api/settings',{mode:val('s-mode'),low:val('s-low'),high:val('s-high'),max_h:val('s-max'),manual_h:val('s-man'),
+  level_from:val('s-from'),notify:val('s-notify'),email_cmd:$('s-cmd').checked?1:0,senders:val('s-senders'),ota_auto:$('s-ota').checked?1:0},'Saved')}
+function refresh(){gj('/api/status').then(update).catch(function(){})}
+refresh();load();setInterval(refresh,4000);
+</script></body></html>)HTML";
 
-// ---------------------------------------------------------------------------
-// JSON status builder
-// ---------------------------------------------------------------------------
+static String esc(const String& s) {
+    String r; r.reserve(s.length() + 4);
+    for (size_t i = 0; i < s.length(); i++) { char c = s[i]; if (c == '"' || c == '\\') { r += '\\'; r += c; } else if ((unsigned char)c < 0x20) r += ' '; else r += c; }
+    return r;
+}
+
 static String buildStatusJson() {
-    char buf[1024];
-    uint32_t upSec = millis() / 1000;
-    uint32_t h = upSec / 3600, m = (upSec % 3600) / 60, s = upSec % 60;
-    char uptimeStr[16];
-    snprintf(uptimeStr, sizeof(uptimeStr), "%luh %02lum %02lus", (unsigned long)h, (unsigned long)m, (unsigned long)s);
-
-    String lastAgbot = "None";
-    if (getSecondsSinceAgbot() != UINT32_MAX) {
-        lastAgbot = getLastAgbotTimestamp();
-    }
-
-    // Escape JSON string helper (basic)
-    auto esc = [](const String& s) -> String {
-        String r; r.reserve(s.length() + 4);
-        for (char c : s) { if (c == '"') r += "\\\""; else if (c == '\\') r += "\\\\"; else r += c; }
-        return r;
-    };
-
-    String json = "{";
-    json += "\"pumpOn\":" + String(isPumpAllowed() ? "true" : "false") + ",";
-    json += "\"mode\":\"" + String(systemStateToString(getSystemState())) + "\",";
-    json += "\"lastAgbot\":\"" + esc(lastAgbot) + "\",";
-    json += "\"rssi\":" + String(WiFi.RSSI()) + ",";
-    json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
-    json += "\"uptime\":\"" + String(uptimeStr) + "\",";
-
-    // Errors
-    const char* err = getActiveError();
-    json += "\"errors\":[";
-    if (err) json += "\"" + esc(String(err)) + "\"";
-    json += "],";
-
-    // Log (last N entries)
-    json += "\"log\":[";
-    int cnt = getLogCount();
-    for (int i = 0; i < cnt; i++) {
-        if (i) json += ",";
-        const char* entry = getLogEntry(i);
-        json += "\"" + esc(String(entry ? entry : "")) + "\"";
-    }
-    json += "],";
-
-    // AgBot status
-    int agbotPct = agbotGetLastValue();
-    bool agbotNever = (agbotPct == -1);
-    uint32_t agbotSec = getSecondsSinceAgbot();
-    json += "\"agbot_pct\":" + String(agbotPct) + ",";
-    json += "\"agbot_never\":" + String(agbotNever ? "true" : "false") + ",";
-    json += "\"agbot_sec\":" + String(agbotSec == UINT32_MAX ? -1 : (int)agbotSec) + ",";
-    json += "\"agbot_fresh\":" + String(agbotIsDataFresh() ? "true" : "false");
-    json += "}";
-
-    return json;
+    String j = zeusStatusJson();          // same object Zeus gets
+    j.remove(j.length() - 1);             // reopen it
+    j += ",\"zeus\":\"" + esc(zeusLinkStatus()) + "\"";
+    j += String(",\"zeus_linked\":") + (zeusLinked() ? "true" : "false");
+    j += String(",\"mail_set\":") + (mailConfigured() ? "true" : "false");
+    j += String(",\"wifi_down\":") + (isWifiDown() ? "true" : "false");
+    j += ",\"log\":[";
+    for (int i = 0; i < getLogCount(); i++) { if (i) j += ","; const char* e = getLogEntry(i); j += "\"" + esc(String(e ? e : "")) + "\""; }
+    j += "]}";
+    return j;
 }
 
-// ---------------------------------------------------------------------------
-// Auth helper
-// ---------------------------------------------------------------------------
+static bool hasSession(AsyncWebServerRequest* req) {
+    if (_sessionToken.length() == 0 || !req->hasHeader("Cookie")) return false;
+    return req->header("Cookie").indexOf("PLCSESS=" + _sessionToken) >= 0;
+}
 static bool checkAuth(AsyncWebServerRequest* req) {
-    if (!req->authenticate(WEB_USERNAME, WEB_PASSWORD)) {
-        req->requestAuthentication("PUMP-PLC");
-        return false;
-    }
+    if (hasSession(req)) return true;
+    if (!req->authenticate(credWebUser().c_str(), credWebPass().c_str())) { req->requestAuthentication("PUMP-PLC"); return false; }
     return true;
 }
+static void sendJson(AsyncWebServerRequest* req, int code, const String& json) {
+    AsyncWebServerResponse* res = req->beginResponse(code, "application/json", json);
+    res->addHeader("Cache-Control", "no-store");
+    req->send(res);
+}
+static void fail(AsyncWebServerRequest* req, const String& why) { sendJson(req, 400, "{\"ok\":false,\"error\":\"" + esc(why) + "\"}"); }
+// form field from the POST body (passwords never travel in the address)
+static String arg(AsyncWebServerRequest* req, const char* name) {
+    if (req->hasParam(name, true)) return req->getParam(name, true)->value();
+    return "";
+}
+static void newSession() {
+    _sessionToken = "";
+    for (int i = 0; i < 4; i++) { char h[9]; snprintf(h, sizeof(h), "%08lx", (unsigned long)esp_random()); _sessionToken += h; }
+}
 
-// ---------------------------------------------------------------------------
-// webServerInit
-// ---------------------------------------------------------------------------
 void webServerInit() {
-    // Dashboard
+    newSession();
+
     _server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        req->send(200, "text/html", DASHBOARD_HTML);
+        AsyncWebServerResponse* res = req->beginResponse(200, "text/html", DASHBOARD_HTML);
+        res->addHeader("Set-Cookie", "PLCSESS=" + _sessionToken + "; Path=/; Max-Age=604800; SameSite=Strict; HttpOnly");
+        res->addHeader("Cache-Control", "no-store");
+        req->send(res);
     });
-
-    // Status JSON
     _server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        req->send(200, "application/json", buildStatusJson());
+        sendJson(req, 200, buildStatusJson());
     });
 
-    // Pump commands — risponde sempre con il JSON aggiornato
-    auto handlePumpCmd = [](AsyncWebServerRequest* req, int cmdCode) {
+    auto pumpCmd = [](AsyncWebServerRequest* req, int code) {
         if (!checkAuth(req)) return;
-        int expected = 0;
-        _pendingCommand.compare_exchange_strong(expected, cmdCode);
-        // Risposta immediata con stato attuale (verrà aggiornato al prossimo loop())
-        req->send(200, "application/json", buildStatusJson());
+        long m = arg(req, "minutes").toInt();
+        if (m < 0 || m > 1440) { fail(req, "minutes: 1 to 1440"); return; }
+        _pendingMinutes = m;
+        _pendingCommand = code;
+        sendJson(req, 200, "{\"ok\":true}");
     };
+    _server.on("/api/pump/on",   HTTP_POST, [pumpCmd](AsyncWebServerRequest* req) { pumpCmd(req, 1); });
+    _server.on("/api/pump/off",  HTTP_POST, [pumpCmd](AsyncWebServerRequest* req) { pumpCmd(req, 2); });
+    _server.on("/api/pump/auto", HTTP_POST, [pumpCmd](AsyncWebServerRequest* req) { pumpCmd(req, 3); });
 
-    _server.on("/api/pump/on",   HTTP_POST, [handlePumpCmd](AsyncWebServerRequest* req){ handlePumpCmd(req, 1); });
-    _server.on("/api/pump/off",  HTTP_POST, [handlePumpCmd](AsyncWebServerRequest* req){ handlePumpCmd(req, 2); });
-    _server.on("/api/pump/auto", HTTP_POST, [handlePumpCmd](AsyncWebServerRequest* req){ handlePumpCmd(req, 3); });
-
-    // AgBot settings — GET: lettura valori correnti
-    _server.on("/api/agbot/settings", HTTP_GET, [](AsyncWebServerRequest* req) {
+    _server.on("/api/settings", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        String json = "{\"low_pct\":" + String(agbotGetLowPct()) +
-                      ",\"high_pct\":" + String(agbotGetHighPct()) +
-                      ",\"pump_max_h\":" + String(agbotGetMaxHours()) + "}";
-        req->send(200, "application/json", json);
+        const Settings& s = cfg();
+        String j = String("{\"mode\":\"") + (s.drain ? "drain" : "fill") + "\",\"low\":" + String(s.low) + ",\"high\":" + String(s.high) +
+                   ",\"max_h\":" + String(s.maxH) + ",\"manual_h\":" + String(s.manualH) + ",\"level_from\":\"" + esc(s.levelFrom) +
+                   "\",\"notify\":\"" + esc(s.notify) + "\",\"email_cmd\":" + (s.emailCmd ? "true" : "false") + ",\"senders\":\"" + esc(s.senders) +
+                   "\",\"ota_auto\":" + (s.otaAuto ? "true" : "false") + ",\"mail_box\":\"" + esc(credEmail()) + "\"}";
+        sendJson(req, 200, j);
     });
-
-    // AgBot settings — POST: validazione server-side + salvataggio NVS
-    // Parametri via query string: low_pct, high_pct, pump_max_h
-    _server.on("/api/agbot/settings", HTTP_POST, [](AsyncWebServerRequest* req) {
+    _server.on("/api/settings", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        int low  = req->arg("low_pct").toInt();
-        int high = req->arg("high_pct").toInt();
-        int maxH = req->arg("pump_max_h").toInt();
-        if (!agbotSetThresholds(low, high, maxH)) {
-            req->send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid values: low must be 1-99, high must be 1-99, low < high, hours 1-72\"}");
-            return;
-        }
-        req->send(200, "application/json", "{\"ok\":true}");
+        Settings n = cfg();
+        n.drain = arg(req, "mode") == "drain";
+        n.low = arg(req, "low").toInt(); n.high = arg(req, "high").toInt();
+        n.maxH = arg(req, "max_h").toInt(); n.manualH = arg(req, "manual_h").toInt();
+        n.levelFrom = arg(req, "level_from"); n.levelFrom.trim();
+        n.notify = arg(req, "notify"); n.notify.trim();
+        n.emailCmd = arg(req, "email_cmd").toInt() != 0;
+        n.senders = arg(req, "senders"); n.senders.trim();
+        n.otaAuto = arg(req, "ota_auto").toInt() != 0;
+        String why;
+        if (!cfgSave(n, &why)) { fail(req, why); return; }
+        addLogEntry("Settings changed on this page");
+        zeusPollSoon();
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
-    // Email settings — GET: valori correnti
-    _server.on("/api/email/settings", HTTP_GET, [](AsyncWebServerRequest* req) {
+    _server.on("/api/link", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        auto esc = [](String s) { s.replace("\\", "\\\\"); s.replace("\"", "\\\""); return s; };
-        String json = "{\"cmd_from\":\"" + esc(manualCmdGetSender()) +
-                      "\",\"agbot_from\":\"" + esc(agbotGetSenderDomain()) + "\"}";
-        req->send(200, "application/json", json);
+        if (!zeusSetLink(arg(req, "code"))) { fail(req, "that is not a link code (copy it whole from Zeus)"); return; }
+        // a new link starts from Zeus's settings
+        Settings s = cfg(); s.rev = 0; cfgSave(s);
+        addLogEntry(zeusLinked() ? "Linked to Zeus" : "Link to Zeus removed");
+        zeusPollSoon();
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
-    // Email settings — POST: validazione + salvataggio NVS
-    // Parametri query string: cmd_from, agbot_from
-    _server.on("/api/email/settings", HTTP_POST, [](AsyncWebServerRequest* req) {
+    _server.on("/api/mailbox", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        String cmdFrom   = req->arg("cmd_from");
-        String agbotFrom = req->arg("agbot_from");
-        if (!manualCmdSetSender(cmdFrom)) {
-            req->send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid command sender (3-64 chars, must contain @ or .)\"}");
-            return;
-        }
-        if (!agbotSetSenderDomain(agbotFrom)) {
-            req->send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid AgBot sender (3-64 chars)\"}");
-            return;
-        }
-        req->send(200, "application/json", "{\"ok\":true}");
+        if (!credSetEmail(arg(req, "addr"), arg(req, "pass"))) { fail(req, "address or password not valid"); return; }
+        addLogEntry("Mailbox login changed");
+        mailPollNow();
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
-    // OTA settings — GET
-    _server.on("/api/ota/settings", HTTP_GET, [](AsyncWebServerRequest* req) {
+    _server.on("/api/webpass", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
-        auto esc = [](String s) { s.replace("\\", "\\\\"); s.replace("\"", "\\\""); return s; };
-        String json = "{\"version\":\"" FW_VERSION "\",\"status\":\"" +
-                      esc(otaGetStatus()) + "\",\"url\":\"" + esc(otaGetUrl()) +
-                      "\",\"check_h\":" + String(otaGetCheckHours()) +
-                      ",\"enabled\":" + String(otaGetEnabled() ? "true" : "false") + "}";
-        req->send(200, "application/json", json);
+        if (!credSetWebPass(arg(req, "pass"))) { fail(req, "6 to 40 characters"); return; }
+        newSession();
+        addLogEntry("Password of this page changed");
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
-    // OTA settings — POST (query string: url, check_h, enabled)
-    _server.on("/api/ota/settings", HTTP_POST, [](AsyncWebServerRequest* req) {
-        if (!checkAuth(req)) return;
-        String url   = req->arg("url");
-        int check_h  = req->arg("check_h").toInt();
-        bool enabled = req->arg("enabled").toInt() != 0;
-        if (!otaSetSettings(url, check_h, enabled)) {
-            req->send(400, "application/json",
-                "{\"ok\":false,\"error\":\"Invalid values: URL must start with http, interval 1-168h\"}");
-            return;
-        }
-        req->send(200, "application/json", "{\"ok\":true}");
-    });
-
-    // OTA check manuale — eseguito nel loop() (mai bloccare un handler async)
     _server.on("/api/ota/check", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
         otaRequestCheck();
-        req->send(200, "application/json", "{\"ok\":true}");
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
-    _server.onNotFound([](AsyncWebServerRequest* req) {
-        req->send(404, "text/plain", "Not found");
+    _server.on("/api/reboot", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        _pendingReboot = true;
+        sendJson(req, 200, "{\"ok\":true}");
     });
-
+    _server.onNotFound([](AsyncWebServerRequest* req) { req->send(404, "text/plain", "Not found"); });
     _server.begin();
-    Serial.println("Web server avviato su porta " + String(WEB_PORT));
+    Serial.println("Web server on port " + String(WEB_PORT));
 }
 
-// ---------------------------------------------------------------------------
-// webServerProcess — eseguito nel loop() principale
-// ---------------------------------------------------------------------------
 void webServerProcess() {
+    if (_pendingReboot.exchange(false)) { addLogEntry("Restart asked on this page"); setPumpAllowed(false); delay(500); ESP.restart(); }
     int cmd = _pendingCommand.exchange(0);
     if (cmd == 0) return;
-
-    // Comandi manuali rifiutati in stato STALE_DATA
-    if (getSystemState() == STATE_STALE_DATA && cmd != 3) {
-        addLogEntry("Web command rejected: STALE_DATA watchdog active");
-        return;
-    }
-
-    switch (cmd) {
-        case 1:  // PUMP ON
-            setPumpAllowed(true);
-            enterManualMode();
-            addLogEntry(("Web: PUMP ON (MANUAL) — " + ntpGetTimestamp()).c_str());
-            break;
-        case 2:  // PUMP OFF
-            setPumpAllowed(false);
-            enterManualMode();
-            addLogEntry(("Web: PUMP OFF (MANUAL) — " + ntpGetTimestamp()).c_str());
-            break;
-        case 3:  // AUTO
-            setSystemState(STATE_AUTO);
-            addLogEntry(("Web: back to AUTO — " + ntpGetTimestamp()).c_str());
-            break;
-    }
+    long m = _pendingMinutes.exchange(0);
+    if (cmd == 1) ctlOn(SRC_WEB, m);
+    else if (cmd == 2) ctlOff(SRC_WEB, m);
+    else ctlAuto(SRC_WEB);
+    zeusPollSoon();
 }

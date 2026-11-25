@@ -3,6 +3,7 @@
 #include <Arduino.h>
 
 static bool _pumpAllowed = false;  // default fail-safe
+static PumpChangeCallback _changeCb = nullptr;
 
 // CH2 è la RIDONDANZA di CH1: si eccita/de-eccita sempre insieme.
 // Se il relè CH1 si guasta, la pompa resta comandata da CH2.
@@ -20,10 +21,19 @@ void pumpControllerInit() {
     _pumpAllowed = false;
 }
 
+void pumpSetChangeCallback(PumpChangeCallback cb) {
+    _changeCb = cb;
+}
+
 void setPumpAllowed(bool allowed) {
+    bool changed = (allowed != _pumpAllowed);
     _pumpAllowed = allowed;
     digitalWrite(PIN_RELAY_CH1, allowed ? HIGH : LOW);
     digitalWrite(PIN_RELAY_CH2, allowed ? HIGH : LOW);   // ridondanza
+
+    // Notifica SOLO le transizioni reali. I relè vengono comunque riscritti
+    // sopra a ogni chiamata (idempotente, fail-safe invariato).
+    if (changed && _changeCb) _changeCb(allowed);
 }
 
 bool isPumpAllowed() {

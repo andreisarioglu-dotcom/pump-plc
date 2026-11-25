@@ -71,6 +71,12 @@ bool wifiManagerConnect() {
 
     if (WiFi.status() == WL_CONNECTED) {
         Serial.println("[WiFiMgr] Connesso: " + WiFi.localIP().toString());
+        // 2.0.0: keep the working network in NVS. A later public (OTA) build has no WiFi password
+        // inside, so it must find it here.
+        _wifiPrefs.begin("wifi", true);
+        bool stored = _wifiPrefs.getString("ssid", "").length() > 0;
+        _wifiPrefs.end();
+        if (!stored && _ssid.length()) _saveCredentials(_ssid, _pass);
         return true;
     }
     Serial.println("[WiFiMgr] Connessione fallita (rete non trovata o password errata)");

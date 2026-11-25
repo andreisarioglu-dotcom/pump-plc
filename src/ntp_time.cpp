@@ -3,19 +3,14 @@
 #include <time.h>
 
 void ntpInit() {
-    // ESP32 Arduino usa SNTP built-in — nessuna libreria extra necessaria
-    configTime(NTP_TZ_OFFSET, 0, NTP_SERVER);
+    // South Australia with daylight saving (1.x used a fixed UTC+10: half an hour or more off)
+    configTzTime(TZ_POSIX, NTP_SERVER, "time.google.com");
 }
-
-bool ntpIsSynced() {
-    struct tm tm;
-    return getLocalTime(&tm, 0);
-}
-
+bool ntpIsSynced() { return time(nullptr) > 1700000000; }
 String ntpGetTimestamp() {
-    struct tm tm;
-    if (!getLocalTime(&tm, 0)) return "??:??:??";
+    if (!ntpIsSynced()) return "--:--";
+    time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
     char buf[20];
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    strftime(buf, sizeof(buf), "%d %b %H:%M:%S", &tm);
     return String(buf);
 }

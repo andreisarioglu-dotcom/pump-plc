@@ -1,5 +1,44 @@
 # PUMP-PLC — CLAUDE.md
 
+## 2.0.0 (25 Nov 2026) — read this first; everything below the line is the 1.x history
+
+**What it is now.** `control.cpp` is the only code that closes the relay. Inputs: Gasbot level emails
+(`mailbox.cpp`), Zeus (`zeus_link.cpp`, table/RPC side in zeus-farm-app `supabase/migrations/20270201_pump_controller.sql`,
+docs/PUMP_CONTROLLER.md there), the controller's own page (`web_server.cpp`), email orders (`mailbox.cpp`).
+Pure text parsing in `text_parse.cpp`, tested on the Mac: `tools/host_tests/run.sh`.
+
+**Why 1.x did not work (found Nov 2026)**
+- Update: `publish_ota.sh` died at `git commit` on a stale `.git/index.lock` (14 Jul), so 1.0.2 never reached GitHub
+  (still 1.0.1 there). On the controller auto-update is off and the URL empty by default. And 1.x installs any
+  *different* version: with auto-update on it would have downgraded 1.0.2 → 1.0.1.
+- STALE_DATA: Gasbot writes only when a threshold is crossed (days apart), so 24 h after any level email the
+  controller locked itself and refused every ON order (email and page) until the next level email.
+- First email order after a restart was swallowed (`_lastUID` stayed -1 while the inbox was empty).
+- Every non-Gasbot email in the inbox was treated as an order from anybody, answered and archived.
+- After manual mode timed out the pump could stay ON with no run limit.
+- A Gasbot email without "is now" was read as level 70% (the tank is called "... shed 70% = OF ...").
+- **The Gmail app password and the WiFi password are inside `ota/firmware.bin` 1.0.0 / 1.0.1 on the public GitHub
+  repo.** Revoke that app password and make a new one; the 2.x public build holds no password (`public_build.h`,
+  checked by `publish_ota.sh`).
+
+**Build.** Two environments (`platformio.ini`): `esp32s3_relay` = private, passwords of `src/config.h` inside, for USB
+or `tools/update_over_lan.sh`; `ota` = public, for GitHub. Build files live in `~/.pio-build/pump-plc` because
+`~/Documents` is on iCloud and stalled the compiler.
+
+**First 2.x on the controller that runs 1.x** (no USB): `tools/update_over_lan.sh`, then on the controller's page set
+the Update URL it prints and press "Check for Update Now". 2.x copies WiFi and mailbox logins into NVS on first start.
+Then paste the Zeus link code on the new page. **Later updates:** raise `FW_VERSION` in `config.h` and
+`config.h.example`, add to `ota/changelog.txt`, run `./publish_ota.sh`.
+
+**Not tested on the board yet:** 2.0.0 compiles (both environments) and the parsers pass 67 host checks, but nothing
+has run on the hardware. First start: watch the serial log, try `level 58` / `level 72` on the serial console with the
+pump breaker off, then one email order and one order from Zeus.
+
+**Kept from 1.x unchanged:** `pump_controller.cpp`, `alarm_io.cpp`, `smtp_raw.cpp`, `wifi_manager.cpp` (now also
+stores a working config.h network in NVS), `pins.h`. A copy of the 1.0.2 sources is in `backup-v1.0.2/` (git-ignored).
+
+---
+
 Handoff document per Claude Code. Stato del progetto, istruzioni di build,
 decisioni architetturali e TODO aperti. Aggiornato dopo ogni task completato.
 
@@ -16,9 +55,10 @@ decisioni architetturali e TODO aperti. Aggiornato dopo ogni task completato.
 | 5 | system_health — watchdog software STALE_DATA + esp_task_wdt | ✅ Completo |
 | 6 | alarm_io — LED WS2812 + buzzer passivo, stati da spec sezione 8 | ✅ Completo |
 | 7 | agbot_email_parser — IMAP read-only, parsing email AgBot | ✅ Completo — adattato al formato Gasbot reale (2026-07-06), 14 unit test host-side OK. Test sul campo con flash pendente |
-| 8 | manual_command_email — IMAP comandi + SMTP risposte | 🟡 IMAP comandi ✅ — SMTP risposte TODO |
+| 8 | manual_command_email — IMAP comandi + SMTP risposte | ✅ Completo — SMTP raw (2026-07-10): conferme comandi, notifica IP al boot, timer onNN/offNN. Test sul campo con flash pendente |
 | 9 | ntp_time | ✅ Completo (usa SNTP built-in ESP32) |
 | 10 | Test integrato end-to-end + cablaggio fisico pompa | 🔲 Da fare dopo task 7-8 |
+| 11 | Fix Safari/iOS + comandi email flessibili + email transizioni pompa + email post-OTA | ✅ Completo (2026-07-13), FW 1.0.2 — 43 unit test parser host-side OK. Flash e test sul campo pendenti |
 
 ---
 
@@ -134,6 +174,7 @@ status  → stampa stato attuale pompa + sistema + uptime
     ├── agbot_email_parser.h/cpp — parsing email AgBot/Gasbot (Task 7 ✅)
     ├── manual_command_email.h/cpp — comandi email via IMAP (Task 8 parziale)
     ├── imap_raw.h/cpp          — client IMAP raw su TLS (WiFiClientSecure)
+    ├── smtp_raw.h/cpp          — client SMTP raw su TLS (invio conferme/notifiche)
     ├── wifi_manager.h/cpp      — STA con credenziali NVS + AP provisioning captive portal
     ├── ota_update.h/cpp        — OTA remoto pull HTTPS (version.txt + firmware.bin)
     └── ntp_time.h/cpp          — sync orario SNTP
@@ -265,6 +306,93 @@ status  → stampa stato attuale pompa + sistema + uptime
 - **Beep connessione persa**: doppio beep basso (600Hz) ogni 60s in
   STATE_WIFI_RECONNECTING (incluso AP provisioning) — `WIFI_BEEP_MS` in alarm_io.cpp.
 
+### Comandi email + SMTP raw + notifica IP (2026-07-10)
+
+- **smtp_raw.cpp**: client SMTP raw su TLS implicito (smtp.gmail.com:465), stesso
+  stile di imap_raw. EHLO → AUTH LOGIN (base64 encoder interno, verificato con
+  test vectors RFC) → MAIL FROM → RCPT TO → DATA (dot-stuffing) → QUIT.
+  Timeout totale 20s, per-riga 8s.
+- **Admin email = NVS `"email"/"cmd_from"`** (default `EMAIL_OWNER`):
+  destinatario di tutte le email in uscita (notifica IP, conferme, allarmi).
+  Configurabile dalla dashboard ("Admin email", card Email Settings).
+  Validazione: indirizzo completo con `@`, no spazi (serve come RCPT TO).
+  **Comandi accettati da QUALSIASI mittente** (richiesta 2026-07-10): il filtro
+  FROM è stato rimosso dal check comandi (resta il NOT FROM AgBot). ATTENZIONE:
+  chiunque scriva alla casella del PLC può comandare la pompa, e ogni email
+  estranea (spam/newsletter) viene cancellata + genera una risposta "unknown
+  command" all'admin.
+- **Comandi email** (subject, case-insensitive): `on`, `off`, `onNN` (ON per NN
+  minuti, 1-1440, poi OFF automatico), `offNN` (OFF tra NN minuti), `auto`,
+  `status`. OGNI comando riceve una email di conferma, inclusi comandi
+  sconosciuti (risposta con lista comandi validi) e comandi rifiutati per
+  STALE_DATA (on/onNN rifiutati come da fail-safe; off/auto sempre accettati).
+- **Timer onNN/offNN**: `_timerEndMs` con aritmetica signed (safe su overflow
+  millis). Alla scadenza: pompa OFF + email "timer expired". Il timer entra in
+  MANUAL; un comando web esplicito lo CANCELLA (`manualCmdCancelTimer()` in
+  `webServerProcess`) — un comando dalla dashboard ha priorità su un timer
+  email precedente. `on`/`off`/`auto` semplici cancellano il timer.
+- **Notifica IP al boot**: `notifyIpAddress()` su GOT_IP (flag volatile settato
+  dal WiFi event task) → email all'admin con URL dashboard, SSID, RSSI e stato.
+  Parte anche a ogni riconnessione (IP potenzialmente cambiato).
+- **Coda outbound** (`_outbox[4]`, retry max 3, min 10s tra tentativi):
+  i callback IMAP NON inviano mai SMTP direttamente — accodano via
+  `queueNotificationEmail()`. `manualCommandEmailProcess()` (ogni loop) invia
+  al massimo UNA email per iterazione e ritorna true se l'ha fatto: in quel
+  caso `loop()` salta la sessione IMAP di quell'iterazione. Mai SMTP (20s) +
+  IMAP (25s) nello stesso ciclo → il WDT hardware (30s) non scatta mai.
+- `sendStatusEmail(context)` (usata da agbot parser per PUMP_ON_MAX e formato
+  sconosciuto) ora è implementata: accoda email con subject "PUMP-PLC: <context>"
+  e body di stato completo (pompa, modo, livello, timer, IP, uptime, versione).
+- Logica dispatch comandi verificata con 20 unit test host-side (on/off/onNN/
+  offNN/limiti 1-1440/input malformati).
+
+### Fix Safari/iOS + comandi flessibili + notifiche transizioni + email post-OTA (2026-07-13, FW 1.0.2)
+
+- **Cookie di sessione (web_server.cpp)**: iOS Safari NON ri-invia le credenziali
+  Basic Auth sulle `fetch()` JavaScript (Chrome sì) → su iPhone tutte le API
+  rispondevano 401 e i campi settings restavano vuoti. Fix: al primo load
+  autenticato di "/" viene emesso un cookie `PLCSESS=<token>` (token casuale
+  per-boot, Max-Age 7gg), accettato come alternativa alla Basic Auth su tutte
+  le API. In più: `Cache-Control: no-store` su tutte le risposte (helper
+  `sendJson`), fetch JS con `cache:'no-store'` + errore esplicito su non-2xx +
+  retry automatico (3 tentativi, 2.5s) sui tre loader di settings.
+- **Parser comandi email flessibile (`_parseCommand`)**: tollera prefissi
+  Re:/Fwd:/R:/I: (anche ripetuti), punteggiatura, parole di contorno ("Please
+  turn the pump ON"), sinonimi (start/stop/state/info), timer separato
+  ("on 10", "off in 30 min") oltre a on10/off25. Regole di sicurezza:
+  (1) subject contenente "pump-plc" = risposta a una NOSTRA notifica → mai
+  on/off/auto, risponde sempre con status ("Re: PUMP-PLC: pump ON" non
+  riaccende la pompa); (2) anti-spam: ≥2 parole sconosciute nel subject →
+  unknown command ("50% off everything sale!" non tocca la pompa — comandi
+  accettati da qualsiasi mittente, serve prudenza). Timer fuori range 1-1440 →
+  risposta dedicata "invalid timer". 43 unit test host-side (replica shim
+  String, /tmp — rifare estraendo `_parseCommand` con awk se serve).
+- **Email a ogni transizione pompa**: `pumpSetChangeCallback()` in
+  pump_controller — scatta SOLO su vere transizioni ON<->OFF, qualunque causa
+  (web, email, AgBot, STALE_DATA, timer, PUMP_ON_MAX, Serial, OTA). La callback
+  (`notifyPumpStateChanged` in manual_command_email) setta un flag; la email
+  è accodata in `manualCommandEmailProcess()` al giro dopo, così la log entry
+  del chiamante è già scritta e finisce nella email come "Reason".
+  Anti-doppione: i punti che inviano GIÀ una propria email per la stessa
+  transizione (conferme comandi email, timer expired, PUMP_ON_MAX) alzano
+  `_pumpNotifySuppress` attorno alla `setPumpAllowed()`
+  (`manualCmdSuppressPumpNotify()`/`manualCmdClearPumpSuppress()` per moduli
+  esterni). Registrata in setup() DOPO `pumpControllerInit()`: il boot non
+  genera notifiche. Side effect utile: STALE_DATA che forza pompa OFF ora
+  genera email (chiude parte del TODO "Allarme STALE_DATA via email"; se la
+  pompa era già OFF non parte nulla).
+- **Email post-aggiornamento OTA**: NVS "ota"/"boot_ver" = ultima versione
+  avviata. Al boot, se diversa da FW_VERSION (e non primo avvio) → email
+  all'admin in inglese con versione vecchia→nuova + changelog scaricato da
+  `<url>/changelog.txt` (best effort, troncato a 1800 char, cache-buster CDN).
+  Inviata ~20s dopo il boot (dopo la notifica IP), una sola volta. Rileva
+  anche i flash locali via USB (comunque utile).
+- **Budget WDT**: `manualCmdDeferSmtp()` posticipa la sessione SMTP di ≥10s —
+  chiamata dopo ogni operazione HTTP lunga di ota_update (check versione,
+  fetch changelog): mai HTTP (15s) + SMTP (20s) nella stessa iterazione.
+- **Serial r1on/r1off**: ora scrivono una log entry (usata come Reason nella
+  email di transizione).
+
 ### OTA remoto — pull HTTPS (ota_update.cpp, 2026-07-06)
 
 - **Pull, non push**: il PLC esce verso internet in HTTPS — funziona da qualsiasi
@@ -280,10 +408,13 @@ status  → stampa stato attuale pompa + sistema + uptime
 - **Flusso di pubblicazione update**:
   1. Incrementare `FW_VERSION` in config.h (E in config.h.example per coerenza)
   2. `pio run` → binario in `.pio/build/esp32s3_relay/firmware.bin`
-  3. Copiare `firmware.bin` + `version.txt` (contenente la nuova versione) in una
-     cartella servita via HTTPS — es. repo GitHub pubblico, URL
+  3. Copiare `firmware.bin` + `version.txt` (contenente la nuova versione) +
+     `changelog.txt` (modifiche in inglese — finisce nella email post-update)
+     in una cartella servita via HTTPS — es. repo GitHub pubblico, URL
      `https://raw.githubusercontent.com/<user>/<repo>/main/ota`
   4. Il PLC si aggiorna al prossimo check (o subito con "Check Now")
+  5. Al primo boot con la nuova versione il PLC invia all'admin la email
+     "firmware updated" con vecchia/nuova versione + changelog
 - HTTPClient con `setInsecure()` (niente pinning) + follow redirects (GitHub).
 
 ### Email — IMAP raw (imap_raw.cpp)
@@ -346,9 +477,14 @@ status  → stampa stato attuale pompa + sistema + uptime
 - [x] **Task 8 — IMAP comandi**: `manual_command_email.cpp` funzionante
   - on/off/auto/status via subject — testato sul campo ✅
   - Usa `imap_raw.cpp` (raw TLS) invece di ESP Mail Client (incompatibile con Gmail)
-- [ ] **Task 8 — SMTP risposte**: `sendStatusEmail()` ancora stub
-  - Inviare risposta email dopo ogni comando (anche non riconosciuti)
-  - `sendStatusEmail()` usata anche per allarmi STALE_DATA
+- [x] **Task 8 — SMTP risposte**: fatto 2026-07-10 via smtp_raw.cpp
+  - Conferma email dopo ogni comando (anche non riconosciuti) ✅
+  - Notifica IP al boot/riconnessione ✅ — comandi timer onNN/offNN ✅
+  - Verifica sul campo con flash pendente
+- [ ] **Allarme STALE_DATA via email**: parzialmente coperto (2026-07-13) —
+  se STALE_DATA forza la pompa da ON a OFF parte la email di transizione con
+  reason. Resta scoperto il caso pompa GIÀ OFF quando scatta il watchdog:
+  valutare una email dedicata in system_health (una sola per transizione)
 - [x] **NVS provisioning WiFi**: fatto 2026-07-06 via wifi_manager (AP captive portal,
   credenziali WiFi in NVS con priorità su config.h)
 - [ ] **NVS provisioning email**: migrare anche credenziali email da `config.h` a NVS

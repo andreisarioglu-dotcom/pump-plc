@@ -17,3 +17,10 @@
 void pumpControllerInit();
 void setPumpAllowed(bool allowed);
 bool isPumpAllowed();
+
+// Callback invocata SOLO quando lo stato pompa CAMBIA davvero (ON<->OFF),
+// qualunque sia la causa (web, email, AgBot, watchdog, timer, OTA, Serial).
+// Registrata in setup() DOPO pumpControllerInit: l'init non la fa mai scattare.
+// Viene chiamata in modo sincrono dal task main (mai da ISR).
+typedef void (*PumpChangeCallback)(bool pumpOn);
+void pumpSetChangeCallback(PumpChangeCallback cb);
