@@ -36,7 +36,10 @@
   #define EMAIL_POLL_S 60            // one mailbox session a minute (levels + commands together)
 #endif
 #ifndef ZEUS_POLL_S
-  #define ZEUS_POLL_S 15
+  #define ZEUS_POLL_S 15             // while the pump runs, someone has the Zeus pump page open, or a command just came
+#endif
+#ifndef ZEUS_IDLE_S
+  #define ZEUS_IDLE_S 60             // nothing going on (2.0.1): every call is a line in Zeus's Supabase logs
 #endif
 #ifndef LEVEL_FRESH_S
   #define LEVEL_FRESH_S (6UL * 3600UL)   // a level email older than this is recorded but does not switch the pump

@@ -1,3 +1,11 @@
+v2.0.1 (2026-11-27) — calls Zeus less often
+
+- Idle, the controller now calls Zeus once a minute instead of every 15 seconds
+  (each call is a line in Zeus's Supabase logs, which have a monthly limit).
+- Still every 15 seconds while the pump runs, while someone has the pump page open
+  in Zeus, right after a command, and while Zeus is not answering. A change on the
+  controller (level, pump on/off) is still reported within a second or two.
+
 v2.0.0 (2026-11-25) — rewritten
 
 - Linked to Zeus: the controller reports what it does (pump on/off with the reason,

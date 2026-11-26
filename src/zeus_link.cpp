@@ -20,6 +20,8 @@ static String   _status = "not checked yet";
 static uint32_t _lastOkS = 0; static bool _everOk = false;
 static String   _bootId;
 static uint32_t _rebootAtMs = 0;
+static uint32_t _fastUntilMs = 0;   // Zeus asked for full speed until then (fast_s: page open, command queued)
+static void fastFor(uint32_t s) { uint32_t until = millis() + s * 1000UL; if ((int32_t)(until - _fastUntilMs) > 0) _fastUntilMs = until; }
 
 bool zeusLinked() { return zeusToken().length() > 0 && zeusUrl().length() > 0; }
 void zeusPollSoon() { _soon = true; }
@@ -141,6 +143,8 @@ static void poll() {
     _status = "ok"; _lastOkS = uptimeS(); _everOk = true;
     otaNetworkProven();
     evAck(doc["ack"] | 0u);
+    long fast = doc["fast_s"] | 0L;          // migration 20270205; older servers leave it out
+    if (fast > 0) fastFor((uint32_t)(fast > 600 ? 600 : fast));
 
     JsonObjectConst c = doc["cfg"];
     if (!c.isNull() && (int)(c["rev"] | 0) != cfg().rev) applySettings(c);
@@ -161,13 +165,17 @@ static void poll() {
             else done(id, st.startsWith("check failed") ? st : String(""), st);
         } else done(id, "this firmware does not know \"" + kind + "\"", "");
         _soon = true;      // report the new state at once
+        fastFor(60);       // and stay quick for the follow-ups
     }
 }
 
 void zeusLinkProcess() {
     if (_rebootAtMs && millis() > _rebootAtMs) { setPumpAllowed(false); delay(200); ESP.restart(); }
     if (!zeusLinked() || WiFi.status() != WL_CONNECTED) return;
-    uint32_t every = (uint32_t)ZEUS_POLL_S * 1000UL;
+    // fast while the pump runs (runs and their end show up in Zeus), while Zeus asks for it, or while Zeus is not answering;
+    // otherwise idle. Anything that changes here (level, pump on/off, page orders) still reports at once via zeusPollSoon().
+    bool fast = isPumpAllowed() || (int32_t)(_fastUntilMs - millis()) > 0 || _status != "ok";
+    uint32_t every = (uint32_t)(fast ? ZEUS_POLL_S : ZEUS_IDLE_S) * 1000UL;
     if (!_soon && millis() - _lastPollMs < every) return;
     if (_soon && millis() - _lastPollMs < 1500) return;      // never more than one call every 1.5 s
     _soon = false; _lastPollMs = millis();
