@@ -1,3 +1,11 @@
+v2.0.2 (2026-11-27) — a pump switched on by hand stops at the stop level
+
+- A pump switched on from Zeus, the controller's page or an email order now stops when
+  a tank level email says the tank reached the stop level (71%), and the controller
+  goes back to automatic. Before, manual mode ignored level emails and only the run
+  limit or an Off order stopped the pump.
+- Manual mode still never starts the pump on a level email.
+
 v2.0.1 (2026-11-27) — calls Zeus less often
 
 - Idle, the controller now calls Zeus once a minute instead of every 15 seconds

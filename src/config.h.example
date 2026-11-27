@@ -73,7 +73,7 @@
 // OTA_MANIFEST_URL: URL base (default; modificabile da dashboard, salvato NVS)
 //   Deve servire <url>/version.txt e <url>/firmware.bin
 // =============================================================================
-#define FW_VERSION            "2.0.1"
+#define FW_VERSION            "2.0.2"
 #define OTA_MANIFEST_URL      ""     // es. "https://raw.githubusercontent.com/<user>/<repo>/main/ota"
 #define OTA_CHECK_INTERVAL_H  6
 

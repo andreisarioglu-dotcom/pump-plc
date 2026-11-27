@@ -70,7 +70,7 @@ String ctlOn(CtlSrc src, long minutes, const String& who) {
     if (!changed) evAdd("command", srcName(src), "on" + (minutes > 0 ? " for " + String(minutes) + " min" : String("")) + ": pump was already on");
     beepSingle();
     return minutes > 0 ? "Pump ON for " + String(minutes) + " minutes, then OFF by itself" + note + "."
-                       : "Pump ON (manual). It stops by itself after " + String(cfg().maxH) + " h at the latest.";
+                       : "Pump ON (manual). It stops by itself when a level email says the tank reached the stop level, or after " + String(cfg().maxH) + " h at the latest.";
 }
 
 String ctlOff(CtlSrc src, long delayMinutes, const String& who) {
@@ -108,7 +108,21 @@ void ctlLevel(int pct, uint32_t ageS, bool ageKnown) {
         evAdd("level", "level", "email " + age + ": too old, pump not changed", -1, pct);
         return;
     }
-    if (getSystemState() == STATE_MANUAL) { evAdd("level", "level", "manual mode: pump not changed", -1, pct); return; }
+    if (getSystemState() == STATE_MANUAL) {
+        // 2.0.2: a pump a person switched on still stops when the tank reaches the stop level (overflow, or a dry
+        // tank when draining). Manual mode never STARTS a pump on a level email. Then automatic again.
+        if (wantOff && isPumpAllowed()) {
+            String edge = s.drain ? "at or under " + String(s.low) : "at or over " + String(s.high);
+            evAdd("level", "level", String(pct) + "% is " + edge + "% (email " + age + "): stop level reached, pump was on by hand", -1, pct);
+            _timerActive = false;
+            switchPump(false, SRC_LEVEL, "tank at " + String(pct) + "%: stop level reached (the pump was on by hand)", "");
+            setSystemState(STATE_AUTO);
+            evAdd("mode", "level", "back to automatic");
+            return;
+        }
+        evAdd("level", "level", "manual mode: pump not changed", -1, pct);
+        return;
+    }
     if (wantOn) {
         evAdd("level", "level", String(pct) + "% is " + (s.drain ? "at or over " + String(s.high) : "at or under " + String(s.low)) + "% (email " + age + ")", -1, pct);
         if (!switchPump(true, SRC_LEVEL, "tank at " + String(pct) + "%", "")) { /* already on: the run limit keeps counting from the first start */ }
