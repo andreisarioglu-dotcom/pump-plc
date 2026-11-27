@@ -96,16 +96,17 @@ String ctlAuto(CtlSrc src, const String& who) {
     return String("Automatic mode: the pump follows the tank level emails. Pump is ") + (isPumpAllowed() ? "ON" : "OFF") + " now.";
 }
 
-void ctlLevel(int pct, uint32_t ageS, bool ageKnown) {
+void ctlLevel(int pct, uint32_t ageS, bool ageKnown, const char* what) {
     _level = pct; _levelAgeAtSeenS = ageKnown ? ageS : 0; _levelSeenS = uptimeS();
     const Settings& s = cfg();
     bool wantOn  = s.drain ? pct >= s.high : pct <= s.low;
     bool wantOff = s.drain ? pct <= s.low  : pct >= s.high;
     String age = ageKnown ? (ageS < 5400 ? String(ageS / 60) + " min old" : String(ageS / 3600) + " h old") : String("age unknown");
+    String src = what;   // "(email 2 min old)" / "(Agbot webhook 0 min old)"
 
     if (ageKnown && ageS > LEVEL_FRESH_S) {
         // the tank may look very different by now: record it, never start or stop a pump on old news
-        evAdd("level", "level", "email " + age + ": too old, pump not changed", -1, pct);
+        evAdd("level", "level", src + " " + age + ": too old, pump not changed", -1, pct);
         return;
     }
     if (getSystemState() == STATE_MANUAL) {
@@ -113,7 +114,7 @@ void ctlLevel(int pct, uint32_t ageS, bool ageKnown) {
         // tank when draining). Manual mode never STARTS a pump on a level email. Then automatic again.
         if (wantOff && isPumpAllowed()) {
             String edge = s.drain ? "at or under " + String(s.low) : "at or over " + String(s.high);
-            evAdd("level", "level", String(pct) + "% is " + edge + "% (email " + age + "): stop level reached, pump was on by hand", -1, pct);
+            evAdd("level", "level", String(pct) + "% is " + edge + "% (" + src + " " + age + "): stop level reached, pump was on by hand", -1, pct);
             _timerActive = false;
             switchPump(false, SRC_LEVEL, "tank at " + String(pct) + "%: stop level reached (the pump was on by hand)", "");
             setSystemState(STATE_AUTO);
@@ -124,11 +125,11 @@ void ctlLevel(int pct, uint32_t ageS, bool ageKnown) {
         return;
     }
     if (wantOn) {
-        evAdd("level", "level", String(pct) + "% is " + (s.drain ? "at or over " + String(s.high) : "at or under " + String(s.low)) + "% (email " + age + ")", -1, pct);
+        evAdd("level", "level", String(pct) + "% is " + (s.drain ? "at or over " + String(s.high) : "at or under " + String(s.low)) + "% (" + src + " " + age + ")", -1, pct);
         if (!switchPump(true, SRC_LEVEL, "tank at " + String(pct) + "%", "")) { /* already on: the run limit keeps counting from the first start */ }
         _timerActive = false;
     } else if (wantOff) {
-        evAdd("level", "level", String(pct) + "% is " + (s.drain ? "at or under " + String(s.low) : "at or over " + String(s.high)) + "% (email " + age + ")", -1, pct);
+        evAdd("level", "level", String(pct) + "% is " + (s.drain ? "at or under " + String(s.low) : "at or over " + String(s.high)) + "% (" + src + " " + age + ")", -1, pct);
         switchPump(false, SRC_LEVEL, "tank at " + String(pct) + "%", "");
         _timerActive = false;
     } else {

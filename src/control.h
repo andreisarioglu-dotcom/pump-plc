@@ -19,7 +19,8 @@ String ctlOff(CtlSrc src, long delayMinutes = 0, const String& who = "");
 String ctlAuto(CtlSrc src, const String& who = "");
 
 // A level read from a Gasbot email. ageS = how old the email is; ageKnown=false when the clock is not set.
-void ctlLevel(int pct, uint32_t ageS, bool ageKnown);
+// what: where the level came from, for the history ("email", "Agbot webhook")
+void ctlLevel(int pct, uint32_t ageS, bool ageKnown, const char* what = "email");
 
 int      ctlLevelPct();                  // -1 = none yet
 uint32_t ctlLevelAgeS();                 // UINT32_MAX = none yet

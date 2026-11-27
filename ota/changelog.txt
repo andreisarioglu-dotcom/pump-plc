@@ -1,3 +1,9 @@
+v2.0.3 (2026-11-27) — tank level from Zeus
+
+- Zeus can now hand the controller a tank level it received from Agbot (hourly export
+  or webhook). It is treated exactly like a level email: start at or under the start
+  level, stop at or over the stop level. Level emails keep working as before.
+
 v2.0.2 (2026-11-27) — a pump switched on by hand stops at the stop level
 
 - A pump switched on from Zeus, the controller's page or an email order now stops when

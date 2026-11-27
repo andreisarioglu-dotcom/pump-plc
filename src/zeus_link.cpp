@@ -156,6 +156,14 @@ static void poll() {
         if (kind == "on")        done(id, "", ctlOn(SRC_ZEUS, minutes));
         else if (kind == "off")  done(id, "", ctlOff(SRC_ZEUS, minutes));
         else if (kind == "auto") done(id, "", ctlAuto(SRC_ZEUS));
+        else if (kind == "level") {
+            // 2.0.3: a tank level Zeus received from Agbot (webhook / hourly export). Same rules as a level email.
+            int pct = cmd["arg"]["pct"] | -1;
+            long ageS = cmd["arg"]["age_s"] | 0L;
+            const char* via = cmd["arg"]["via"] | "Zeus";
+            if (pct < 0 || pct > 100) done(id, "level must be 0 to 100", "");
+            else { ctlLevel(pct, (uint32_t)(ageS < 0 ? 0 : ageS), true, via); done(id, "", String("tank ") + pct + "%: pump " + (isPumpAllowed() ? "ON" : "OFF")); }
+        }
         else if (kind == "reboot") { done(id, "", "restarting (the pump is OFF after a restart)"); _rebootAtMs = millis() + 1500; }
         else if (kind == "ota_check") {
             bool newer = false;
